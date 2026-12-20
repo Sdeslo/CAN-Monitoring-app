@@ -1,0 +1,18 @@
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+
+# This repository is public: databases and recordings may come from confidential systems.
+# Only made-up files belong in tests/data/.
+*.dbc
+*.kcd
+*.sym
+*.asc
+*.blf
+*.mf4
+*.trc
+*.log
+!tests/data/**

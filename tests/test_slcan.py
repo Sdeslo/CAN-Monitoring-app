@@ -1,0 +1,127 @@
+import pytest
+
+from can_monitor.buses.bus import BusError, BusSettings, Mode
+from can_monitor.buses.slcan import SlcanBus, parse_frame
+from can_monitor.core.frame import Frame
+
+SETTINGS = BusSettings(bitrate=500_000, data_bitrate=2_000_000, mode=Mode.NORMAL)
+
+
+class FakePort:
+    """Answers commands like the firmware, and sends `frames` once the channel is open."""
+
+    def __init__(self, frames: bytes = b"", refuse: bytes | None = None, is_silent: bool = False):
+        self.commands: list[bytes] = []
+        self.is_closed = False
+        self.incoming = b""
+        self._frames = frames
+        self._refuse = refuse
+        self._is_silent = is_silent
+
+    @property
+    def in_waiting(self) -> int:
+        return len(self.incoming)
+
+    def read(self, size: int = 1) -> bytes:
+        data, self.incoming = self.incoming[:size], self.incoming[size:]
+        return data
+
+    def write(self, data: bytes) -> None:
+        for command in data.split(b"\r")[:-1]:
+            self.commands.append(command)
+            if self._is_silent:
+                continue
+            if command == self._refuse:
+                self.incoming += b"\a"
+            elif command in (b"O", b"L"):
+                self.incoming += self._frames
+            elif command == b"V":
+                self.incoming += b"V0100\r"
+
+    def close(self) -> None:
+        self.is_closed = True
+
+
+@pytest.mark.parametrize(
+    ("line", "frame"),
+    [
+        (b"t12320AFF", Frame(1, 0x123, b"\x0a\xff", 2)),
+        (b"T18FF50E5101", Frame(1, 0x18FF50E5, b"\x01", 1, is_extended=True)),
+        (b"r7DF8", Frame(1, 0x7DF, b"", 8, is_remote=True)),
+        (b"d1009" + b"AB" * 12, Frame(1, 0x100, b"\xab" * 12, 12, is_fd=True)),
+        (
+            b"B00000100F" + b"01" * 64,
+            Frame(1, 0x100, b"\x01" * 64, 64, True, False, True, True),
+        ),
+    ],
+)
+def test_every_kind_of_frame_is_read(line, frame):
+    assert parse_frame(line, 1) == frame
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        b"",
+        b"V0100",
+        b"\a",
+        b"t12",
+        b"t1232AA",  # a data byte is missing
+        b"t1231AABB",  # a byte too many
+        b"t8001AA",  # larger than 11 bits
+        b"t1239" + b"00" * 12,  # classic CAN holds 8 bytes at most
+        b"t1231 A",
+        b"t1_31AA",
+        b"T200000000",
+    ],
+)
+def test_a_damaged_line_is_not_a_frame(line):
+    assert parse_frame(line, 1) is None
+
+
+def test_a_frame_split_between_two_reads_is_kept():
+    port = FakePort()
+    bus = SlcanBus(port, SETTINGS, clock=lambda: 5.0)
+    port.incoming = b"t1231AA\rt12"
+    assert bus.read() == [Frame(5.0, 0x123, b"\xaa", 1)]
+    port.incoming = b"41BB\r"
+    assert bus.read() == [Frame(5.0, 0x124, b"\xbb", 1)]
+    assert bus.malformed_count == 0
+
+
+def test_a_damaged_line_is_counted():
+    port = FakePort()
+    bus = SlcanBus(port, SETTINGS)
+    port.incoming = b"t12AA\r"
+    assert bus.read() == []
+    assert bus.malformed_count == 1
+
+
+def test_frames_that_arrive_while_connecting_are_kept():
+    bus = SlcanBus(FakePort(frames=b"t1230\r"), SETTINGS)
+    assert [frame.can_id for frame in bus.read()] == [0x123]
+
+
+@pytest.mark.parametrize(
+    ("mode", "commands"),
+    [(Mode.NORMAL, [b"O"]), (Mode.LISTEN_ONLY, [b"L"]), (Mode.LOOPBACK, [b"M2", b"O"])],
+)
+def test_the_channel_opens_in_the_chosen_mode(mode, commands):
+    port = FakePort()
+    SlcanBus(port, BusSettings(500_000, 5_000_000, mode))
+    assert port.commands[-(len(commands) + 3) :] == [b"S6", b"Y5", *commands, b"V"]
+
+
+def test_a_refused_setting_fails_and_releases_the_port():
+    port = FakePort(refuse=b"S6")
+    with pytest.raises(BusError, match="refused"):
+        SlcanBus(port, SETTINGS)
+    assert port.commands[-1] == b"C"
+    assert port.is_closed
+
+
+def test_a_port_that_is_not_the_adapter_fails():
+    port = FakePort(is_silent=True)
+    with pytest.raises(BusError, match="No answer"):
+        SlcanBus(port, SETTINGS)
+    assert port.is_closed
