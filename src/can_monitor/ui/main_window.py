@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QPushButton,
     QSplitter,
+    QTabWidget,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -29,6 +30,7 @@ from can_monitor.core.frame import Frame
 from can_monitor.core.id_filter import IdFilter, parse_id_filter
 from can_monitor.core.session import Session, SessionState
 from can_monitor.core.traffic import TRACE_MAX_FRAMES, IdSummary, Traffic
+from can_monitor.ui.database_editor import DatabaseEditor
 from can_monitor.ui.tables import IdTable, TraceTable, make_view
 
 REFRESH_PERIOD_MS = 40
@@ -72,7 +74,14 @@ class MainWindow(QMainWindow):
         layout.addLayout(self._build_connection_row())
         layout.addLayout(self._build_view_row())
         layout.addWidget(tables, 1)
-        self.setCentralWidget(body)
+        self.database_editor = DatabaseEditor()
+        self._tabs = QTabWidget()
+        self._tabs.setDocumentMode(True)
+        self._tabs.addTab(body, "Monitor")
+        self._tabs.addTab(self.database_editor, "Database editor")
+        self.database_editor.title_changed.connect(self._show_database_title)
+        self.database_editor.title_changed.emit("New database")
+        self.setCentralWidget(self._tabs)
 
         self._state_label = QLabel("Disconnected")
         self._rate_label = QLabel()
@@ -252,7 +261,16 @@ class MainWindow(QMainWindow):
         self._trace.clear()
         self._show_ids()
 
+    def _show_database_title(self, title: str) -> None:
+        """The file name goes in the window title; the tab only says whether it's unsaved."""
+        is_modified = title.endswith(" *")
+        self._tabs.setTabText(1, "Database editor *" if is_modified else "Database editor")
+        self.setWindowTitle(f"CAN Monitor — {title}")
+
     def closeEvent(self, event: QCloseEvent) -> None:
+        if not self.database_editor.confirm_discard():
+            event.ignore()
+            return
         if self._session:
             self._session.stop()
         super().closeEvent(event)

@@ -4,9 +4,9 @@ Desktop app to monitor, send, decode and plot CAN traffic, with a database edito
 Kvaser CanKing. Personal use, Windows and Linux. Level: Project. Phase: exploring.
 This repository is public: no databases, recordings or names from work.
 
-## Steps (approved by the user, 2026-12-19)
-1 monitor, 2 send, 3 log and replay, 4 DBC decoding, 5 live plots, 6 database editor, 7 packaging.
-Steps 5 and 6 swap if the user has no DBC files. Out for now: LIN, J1939, scripting, firmware update.
+## Steps (approved by the user, 2026-12-19; reordered 2026-12-20 while the hardware is on order)
+Done: monitor, database editor. Next: DBC decoding in the monitor, then send, log and replay,
+live plots, packaging. Out for now: LIN, J1939, scripting, firmware update.
 
 ## Decisions
 - Python with PySide6 (user, 2026-12-19). `prototype/ui_load_test.py` kept up with a full bus while
@@ -15,11 +15,18 @@ Steps 5 and 6 swap if the user has no DBC files. Out for now: LIN, J1939, script
 - Own SLCAN driver instead of python-can (Claude, 2026-12-19): python-can ignores the adapter's
   error replies, so a refused bitrate goes unnoticed, and it has no loopback. Add python-can behind
   `buses/bus.py` if Kvaser or PEAK support is wanted.
+- cantools reads and writes DBC files (Claude, 2026-12-20): a made-up file with comments,
+  attributes, value tables, multiplexing, signal groups and environment variables came back
+  complete, while canmatrix dropped the version and the database comment. The editor edits
+  cantools' objects directly. `tests/data/sample.dbc` is the round-trip check: add to it when a
+  DBC feature matters.
+- The editor refuses values a DBC file can't hold and warns about the rest (checks.py), so that
+  files made elsewhere still open. The first save over an opened file keeps a `.bak` copy.
 - The protocol contract is `Firmware/app/slcan.h` in Sdeslo/CAN-USB-adapter. A change there changes
   `buses/slcan.py` too.
 
 ## Layout rules
-- `core/` and `buses/` never import Qt. Only `buses/` talks to adapters.
+- `core/`, `buses/` and `database/` never import Qt. Only `buses/` talks to adapters.
 - The window refreshes on a timer from `Traffic`, never once per frame: that is what keeps it smooth.
 
 ## Check
