@@ -5,7 +5,9 @@ description = "Monitor, send and decode CAN bus traffic on Windows and Linux"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "asammdf>=8.8.35",
     "cantools>=46",
+    "pyqtgraph>=0.14.0",
     "pyserial>=3.5",
     "pyside6-essentials>=6.8",
 ]

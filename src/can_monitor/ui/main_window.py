@@ -31,6 +31,7 @@ from can_monitor.core.id_filter import IdFilter, parse_id_filter
 from can_monitor.core.session import Session, SessionState
 from can_monitor.core.traffic import TRACE_MAX_FRAMES, IdSummary, Traffic
 from can_monitor.ui.database_editor import DatabaseEditor
+from can_monitor.ui.log_viewer import LogViewer
 from can_monitor.ui.tables import IdTable, TraceTable, make_view
 
 REFRESH_PERIOD_MS = 40
@@ -79,6 +80,8 @@ class MainWindow(QMainWindow):
         self._tabs.setDocumentMode(True)
         self._tabs.addTab(body, "Monitor")
         self._tabs.addTab(self.database_editor, "Database editor")
+        self.log_viewer = LogViewer(lambda: self.database_editor.document)
+        self._tabs.addTab(self.log_viewer, "Log viewer")
         self.database_editor.title_changed.connect(self._show_database_title)
         self.database_editor.title_changed.emit("New database")
         self.setCentralWidget(self._tabs)

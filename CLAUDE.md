@@ -5,8 +5,8 @@ Kvaser CanKing. Personal use, Windows and Linux. Level: Project. Phase: explorin
 This repository is public: no databases, recordings or names from work.
 
 ## Steps (approved by the user, 2026-12-19; reordered 2026-12-20 while the hardware is on order)
-Done: monitor, database editor. Next: DBC decoding in the monitor, then send, log and replay,
-live plots, packaging. Out for now: LIN, J1939, scripting, firmware update.
+Done: monitor, database editor, log viewer (MF4/MDF, added by the user 2026-12-20). Next: DBC
+decoding in the monitor, then send, log and replay, live plots, packaging. Out for now: LIN, J1939, scripting, firmware update.
 
 ## Decisions
 - Python with PySide6 (user, 2026-12-19). `prototype/ui_load_test.py` kept up with a full bus while
@@ -22,11 +22,16 @@ live plots, packaging. Out for now: LIN, J1939, scripting, firmware update.
   DBC feature matters.
 - The editor refuses values a DBC file can't hold and warns about the rest (checks.py), so that
   files made elsewhere still open. The first save over an opened file keeps a `.bak` copy.
+- Logs: asammdf reads MF4/MDF and pyqtgraph plots (Claude, 2026-12-20). Raw CAN frames are decoded
+  by `logs/mdf_log.py` with numpy, from the editor's cantools database and `signal_bits`, not by
+  asammdf's `extract_bus_logging`, which needs canmatrix or a saved file, so unsaved edits wouldn't
+  show. `tests/test_logs.py` checks it against cantools frame by frame; 1M frames take about 1 s.
+  Test logs are made up by `tests/conftest.py`: never commit a real recording.
 - The protocol contract is `Firmware/app/slcan.h` in Sdeslo/CAN-USB-adapter. A change there changes
   `buses/slcan.py` too.
 
 ## Layout rules
-- `core/`, `buses/` and `database/` never import Qt. Only `buses/` talks to adapters.
+- `core/`, `buses/`, `database/` and `logs/` never import Qt. Only `buses/` talks to adapters.
 - The window refreshes on a timer from `Traffic`, never once per frame: that is what keeps it smooth.
 
 ## Check

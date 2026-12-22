@@ -43,6 +43,8 @@ class Document:
         self._redo: list[Edit] = []
         self._saved_at: int | None = 0
         self._has_backup = False
+        self.revision = 0
+        """Goes up with every change, undo and redo, so readers know when to look again."""
 
     @classmethod
     def open(cls, path: Path) -> "Document":
@@ -334,6 +336,7 @@ class Document:
         self._redo.clear()
 
     def _refresh(self) -> None:
+        self.revision += 1
         self.database.refresh()
 
     @staticmethod
