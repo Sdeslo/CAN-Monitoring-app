@@ -181,6 +181,12 @@ def value_names_from_rows(rows: list[tuple[str, str]]) -> dict[int, str]:
     return names
 
 
+def physical_value_names(signal: Signal) -> dict[float, str]:
+    """A DBC file names the values before the factor and the offset."""
+    choices = (signal.choices or {}).items()
+    return {int(k) * signal.scale + signal.offset: str(v) for k, v in choices}
+
+
 def format_value_names(names: dict[int, str]) -> str:
     return ", ".join(f"{name}={value}" for value, name in sorted(names.items()))
 

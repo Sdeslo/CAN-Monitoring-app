@@ -27,7 +27,7 @@ class BusSettings:
 class Bus(Protocol):
     @property
     def malformed_count(self) -> int:
-        """Lines from the adapter that were not valid frames."""
+        """Error frames, and data from the adapter that was not a valid frame."""
 
     def read(self) -> list[Frame]:
         """Waits briefly, and returns an empty list if nothing came. Raises BusError when the

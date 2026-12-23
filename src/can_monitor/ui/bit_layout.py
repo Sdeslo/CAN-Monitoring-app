@@ -30,6 +30,7 @@ class BitLayout(QWidget):
         self._selected: Signal | None = None
         self._owners: dict[int, list[Signal]] = {}
         self.setMouseTracking(True)
+        self.setBackgroundRole(QPalette.Base)
 
     def show_message(self, message: Message | None, selected: Signal | None) -> None:
         self._message, self._selected = message, selected
@@ -79,7 +80,7 @@ class BitLayout(QWidget):
             fill = OVERLAP_COLOR
         elif owners:
             fill = QColor(colors[id(self._shown(owners))])
-            if self._selected is not None and self._selected not in owners:
+            if self._is_dimmed(owners):
                 fill.setAlpha(DIMMED_ALPHA)
         else:
             fill = palette.color(QPalette.Base)
@@ -91,12 +92,18 @@ class BitLayout(QWidget):
             painter.drawRect(rect.adjusted(1, 1, -1, -1))
         painter.save()
         painter.setFont(small)
-        painter.setPen(QColor(0, 0, 0, 130) if owners else palette.color(QPalette.PlaceholderText))
+        number_color = palette.color(QPalette.PlaceholderText)
+        if is_overlap or (owners and not self._is_dimmed(owners)):
+            number_color = QColor(0, 0, 0, 130)
+        painter.setPen(number_color)
         inner = rect.adjusted(3, 1, -3, -1)
         painter.drawText(inner, Qt.AlignRight | Qt.AlignBottom, str(bit))
         if any(signal.start == bit for signal in owners):
             painter.drawText(inner, Qt.AlignLeft | Qt.AlignTop, "▸")
         painter.restore()
+
+    def _is_dimmed(self, owners: list[Signal]) -> bool:
+        return self._selected is not None and self._selected not in owners
 
     def _shown(self, owners: list[Signal]) -> Signal:
         """Multiplexed signals share bits: show the selected one, else the first."""
@@ -111,7 +118,6 @@ class BitLayout(QWidget):
 
     def _paint_names(self, painter: QPainter) -> None:
         """Each signal's name over its first run of cells within a row."""
-        painter.setPen(Qt.black)
         named = set()
         for row in range(self._message.length):
             column = 0
@@ -126,6 +132,9 @@ class BitLayout(QWidget):
                 run = self._cell(row, column).united(self._cell(row, end))
                 rect = run.adjusted(4, 0, -4, -6)
                 text = painter.fontMetrics().elidedText(shown.name, Qt.ElideRight, rect.width())
+                # A dimmed colour is close to the background's, which may be dark.
+                is_dimmed = self._is_dimmed([shown])
+                painter.setPen(self.palette().color(QPalette.Text) if is_dimmed else Qt.black)
                 painter.drawText(rect, Qt.AlignLeft | Qt.AlignVCenter, text)
                 named.add(id(shown))
                 column = end + 1

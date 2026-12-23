@@ -10,6 +10,7 @@ dependencies = [
     "pyqtgraph>=0.14.0",
     "pyserial>=3.5",
     "pyside6-essentials>=6.8",
+    "python-can>=4.7",
 ]
 
 [project.gui-scripts]

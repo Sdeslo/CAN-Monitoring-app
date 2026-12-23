@@ -1,5 +1,6 @@
 import os
 import time
+from pathlib import Path
 
 import pytest
 
@@ -7,9 +8,11 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication
 
-from can_monitor.buses.bus import BusError
+from can_monitor.buses.bus import BusError, Mode
+from can_monitor.buses.vendor import VendorAdapter
+from can_monitor.database.fields import SIGNAL_FIELDS
 from can_monitor.ui import main_window
-from can_monitor.ui.main_window import SIMULATED, MainWindow
+from can_monitor.ui.main_window import SIMULATED, SIMULATED_FULL, MainWindow
 
 TIMEOUT_S = 5
 
@@ -82,3 +85,60 @@ def test_a_failed_connection_shows_why_and_can_be_retried(window, monkeypatch):
     window._connect.click()
     wait_until(lambda: window._state_label.text() == "COM9 can't be opened.")
     assert window._connect.text() == "Connect"
+
+
+def test_only_what_the_selected_adapter_supports_can_be_chosen(window, monkeypatch):
+    leaf = VendorAdapter("kvaser", 0, "Kvaser Leaf", False, (Mode.NORMAL,))
+    monkeypatch.setattr(main_window, "list_vendor_adapters", lambda: [leaf])
+    window._list_ports()
+    window._port.setCurrentIndex(0)
+    enabled = [window._mode.model().item(i).isEnabled() for i in range(window._mode.count())]
+    assert enabled == [mode is Mode.NORMAL for mode in Mode]
+    assert not window._data_bitrate.isEnabled()
+    assert window._mode.currentData() is Mode.LISTEN_ONLY  # Not switched behind the user's back.
+    window._list_ports()
+    assert window._port.currentText() == "Kvaser Leaf"
+    window._connect.click()
+    wait_until(lambda: "no listen only mode" in window._state_label.text())
+
+
+def test_lines_show_decoded_values_once_a_database_is_open_and_follow_its_edits(window):
+    signals = window._ids.HEADERS.index("Signals")
+    assert window._views[0].isColumnHidden(signals)
+    window.database_editor.open_path(Path(__file__).parent / "data" / "sample.dbc")
+    window._port.setCurrentIndex(window._port.findData(SIMULATED_FULL))
+    window._connect.click()
+    wait_until(lambda: window._ids.rowCount() > 0)
+    assert not window._views[0].isColumnHidden(signals)
+    assert window._ids.data(window._ids.index(0, 1)) == "EngineData"
+    assert "EngineSpeed" in window._ids.data(window._ids.index(0, signals))
+    document = window.database_editor.document
+    document.set_field(document.database.messages[0].signals[0], SIGNAL_FIELDS[0], "Speed")
+    wait_until(lambda: window._ids.data(window._ids.index(0, signals)).startswith("Speed "))
+    document.undo()
+
+
+def test_clicking_a_signal_graphs_it_and_the_frame_list_stays_one_click_away(window):
+    window.database_editor.open_path(Path(__file__).parent / "data" / "sample.dbc")
+    window._port.setCurrentIndex(window._port.findData(SIMULATED_FULL))
+    window._connect.click()
+    wait_until(lambda: window._ids.rowCount() > 0)
+    view = window._views[0]
+    view.clicked.emit(window._ids.index(0, 0))
+    window._lower_buttons.button(1).click()
+    assert window._views[1].isVisible()
+    view.clicked.emit(window._ids.index(1, 0))
+    assert [key.name for key in window._graphs.colors] == ["EngineSpeed"]
+    assert window._graphs.isVisible()
+    window._remove_graphs.click()
+    assert not window._graphs.colors
+
+
+def test_the_monitor_can_decode_with_its_own_file(window):
+    window.database_choice.open_file(Path(__file__).parent / "data" / "sample.dbc")
+    window._port.setCurrentIndex(window._port.findData(SIMULATED_FULL))
+    window._connect.click()
+    wait_until(lambda: window._ids.rowCount() > 0)
+    assert window._ids.data(window._ids.index(0, 1)) == "EngineData"
+    assert window.database_editor.document.path is None
+    assert window.log_viewer.database_choice.document is window.database_editor.document

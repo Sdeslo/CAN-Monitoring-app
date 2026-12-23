@@ -16,6 +16,8 @@ class IdSummary:
     count: int
     period_s: float | None
     """Smoothed, because USB delivers frames in groups."""
+    delta_s: float | None
+    """Between the last two frames."""
 
 
 class Traffic:
@@ -39,9 +41,7 @@ class Traffic:
                 self._total += 1
                 key = (frame.is_extended, frame.can_id)
                 previous = self._by_id.get(key)
-                self._by_id[key] = IdSummary(
-                    frame, previous.count + 1 if previous else 1, _next_period(previous, frame)
-                )
+                self._by_id[key] = _summarize(previous, frame)
 
     def clear(self) -> None:
         with self._lock:
@@ -63,10 +63,11 @@ class Traffic:
             return frames, self._total
 
 
-def _next_period(previous: IdSummary | None, frame: Frame) -> float | None:
+def _summarize(previous: IdSummary | None, frame: Frame) -> IdSummary:
     if previous is None:
-        return None
-    interval_s = frame.time_s - previous.latest.time_s
-    if previous.period_s is None:
-        return interval_s
-    return previous.period_s + PERIOD_SMOOTHING * (interval_s - previous.period_s)
+        return IdSummary(frame, 1, None, None)
+    delta_s = frame.time_s - previous.latest.time_s
+    period_s = delta_s
+    if previous.period_s is not None:
+        period_s = previous.period_s + PERIOD_SMOOTHING * (delta_s - previous.period_s)
+    return IdSummary(frame, previous.count + 1, period_s, delta_s)

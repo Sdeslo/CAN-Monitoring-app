@@ -139,6 +139,7 @@ dependencies = [
     { name = "pyqtgraph" },
     { name = "pyserial" },
     { name = "pyside6-essentials" },
+    { name = "python-can" },
 ]
 
 [package.dev-dependencies]
@@ -154,6 +155,7 @@ requires-dist = [
     { name = "pyqtgraph", specifier = ">=0.14.0" },
     { name = "pyserial", specifier = ">=3.5" },
     { name = "pyside6-essentials", specifier = ">=6.8" },
+    { name = "python-can", specifier = ">=4.7" },
 ]
 
 [package.metadata.requires-dev]

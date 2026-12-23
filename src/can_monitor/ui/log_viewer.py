@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 import pyqtgraph as pg
 from cantools.database import Database
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtGui import QAction, QGuiApplication, QPalette, QShowEvent
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -25,43 +25,61 @@ from PySide6.QtWidgets import (
 )
 
 from can_monitor.database.document import Document
-from can_monitor.logs.mdf_log import ChannelRef, Decoded, Frames, LogFile, Trace, decode
+from can_monitor.database.fields import physical_value_names
+from can_monitor.logs.mdf_log import (
+    ChannelRef,
+    Decoded,
+    Frames,
+    LogFile,
+    Trace,
+    decode,
+)
 from can_monitor.ui.bit_layout import signal_color
+from can_monitor.ui.database_choice import DatabaseChoice
+from can_monitor.ui.graphs import (
+    LEFT_AXIS_WIDTH_PX,
+    add_plot,
+    find_states,
+    graph_height,
+    label_unit,
+    name_states,
+    state_positions,
+    with_unit,
+)
+from can_monitor.ui.theme import TOOLBAR_ICON_SIZE, set_icon, set_kind
 
-FROM_EDITOR = "Database editor"
-OTHER_DBC = "Other DBC file…"
 ONE_GRAPH = "One graph"
 GRAPH_EACH = "One graph per signal"
-GRAPH_HEIGHT_PX = 140
-LEFT_AXIS_WIDTH_PX = 110
 SHOWN_UNKNOWN_IDS = 5
 
 
 class LogViewer(QWidget):
     def __init__(self, editor_document: Callable[[], Document]) -> None:
         super().__init__()
-        self._editor_document = editor_document
         self._log: LogFile | None = None
         self._frames: Frames | None = None
-        self._other_database: tuple[Path, Database] | None = None
-        self._decoded_with: tuple | None = None
+        self._decoded_with: tuple[Document, int] | None = None
         self._entries: dict[str, Trace | ChannelRef] = {}
         self._channels: dict[str, ChannelRef] = {}
         self._read: dict[str, Trace] = {}
 
         toolbar = QToolBar()
+        toolbar.setIconSize(TOOLBAR_ICON_SIZE)
         open_log = QAction("Open log…", self)
         open_log.triggered.connect(self._choose_log)
         toolbar.addAction(open_log)
+        set_icon(open_log, "open")
+        toolbar.widgetForAction(open_log).setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
         toolbar.addSeparator()
         toolbar.addWidget(QLabel(" Decode with "))
-        self._database_choice = QComboBox()
-        self._database_choice.addItems([FROM_EDITOR, OTHER_DBC])
-        self._database_choice.activated.connect(self._database_chosen)
-        toolbar.addWidget(self._database_choice)
+        self.database_choice = DatabaseChoice(editor_document)
+        self.database_choice.changed.connect(self._decode)
+        self.database_choice.failed.connect(lambda error: self._status.setText(error))
+        toolbar.addWidget(self.database_choice)
 
         self._status = QLabel("Open an MF4 or MDF log.")
         self._status.setWordWrap(True)
+        set_kind(self._status, "muted")
 
         self._filter = QLineEdit(placeholderText="Find a signal")
         self._filter.textChanged.connect(self._apply_filter)
@@ -89,10 +107,6 @@ class LogViewer(QWidget):
         time_row.addWidget(self._to)
         side_layout.addLayout(time_row)
 
-        palette = self.palette()
-        pg.setConfigOptions(
-            background=palette.color(QPalette.Base), foreground=palette.color(QPalette.Text)
-        )
         self._graphs = pg.GraphicsLayoutWidget()
         self._scroll = QScrollArea()
         self._scroll.setWidgetResizable(True)
@@ -106,10 +120,18 @@ class LogViewer(QWidget):
         splitter.setSizes([300, 1000])
 
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 10, 16, 16)
         layout.addWidget(toolbar)
         layout.addWidget(self._status)
         layout.addWidget(splitter, 1)
         self._plot()
+
+    def changeEvent(self, event: QEvent) -> None:
+        super().changeEvent(event)
+        # The graphs don't follow the palette by themselves. Later, because Qt is still going
+        # through the graphs here: replacing them now crashes.
+        if event.type() == QEvent.PaletteChange and hasattr(self, "_plots"):
+            QTimer.singleShot(0, self, self._plot)
 
     # Loading
 
@@ -136,52 +158,24 @@ class LogViewer(QWidget):
         self._decoded_with = None
         self._decode()
 
-    def _database_chosen(self) -> None:
-        if self._database_choice.currentText() == OTHER_DBC:
-            path, _ = QFileDialog.getOpenFileName(self, "Decode with", "", "DBC files (*.dbc)")
-            if not path:
-                self._database_choice.setCurrentText(self._database_label())
-                return
-            try:
-                database = Document.open(Path(path)).database
-            except ValueError as error:
-                self._status.setText(str(error))
-                self._database_choice.setCurrentText(self._database_label())
-                return
-            self._other_database = (Path(path), database)
-            if self._database_choice.count() > 2:
-                self._database_choice.removeItem(2)
-            self._database_choice.addItem(Path(path).name)
-            self._database_choice.setCurrentIndex(2)
-        self._decode()
-
-    def _database_label(self) -> str:
-        return self._database_choice.itemText(2) if self._other_database else FROM_EDITOR
-
-    def _database(self) -> tuple[tuple, Database, str]:
-        """(what it was decoded with, so it's done again only after a change, database, name)"""
-        if self._database_choice.currentText() == FROM_EDITOR or not self._other_database:
-            document = self._editor_document()
-            name = document.path.name if document.path else "the new database"
-            return (id(document), document.revision), document.database, name
-        path, database = self._other_database
-        return (path,), database, path.name
-
     def showEvent(self, event: QShowEvent) -> None:
         # The editor's database may have changed while this tab was hidden.
         super().showEvent(event)
-        if self._log and self._database()[0] != self._decoded_with:
+        document = self.database_choice.document
+        if self._log and (document, document.revision) != self._decoded_with:
             self._decode()
 
     def _decode(self) -> None:
         if self._log is None:
             return
-        key, database, database_name = self._database()
+        document = self.database_choice.document
+        database = document.database
+        database_name = document.path.name if document.path else "the new database"
         decoded = None
         if self._frames is not None:
             with _busy():
                 decoded = decode(self._frames, database)
-        self._decoded_with = key
+        self._decoded_with = (document, document.revision)
         self._read = {}  # Their value names may come from the database.
         checked = self._checked_labels()
         self._entries = {trace.label: trace for trace in decoded.traces} if decoded else {}
@@ -260,16 +254,14 @@ class LogViewer(QWidget):
             if not trace.value_names:
                 # Loggers often store the numbers only: take the table of the database
                 # signal with that name, when only one has it.
-                _, database, _ = self._database()
                 same_name = [
                     signal
-                    for message in database.messages
+                    for message in self.database_choice.document.database.messages
                     for signal in message.signals
                     if signal.name == trace.name
                 ]
                 if len(same_name) == 1 and same_name[0].choices:
-                    choices = same_name[0].choices
-                    trace.value_names = {int(k): str(v) for k, v in choices.items()}
+                    trace.value_names = physical_value_names(same_name[0])
             self._read[label] = trace
         return self._read[label]
 
@@ -278,6 +270,8 @@ class LogViewer(QWidget):
     def _plot(self) -> None:
         self._graphs.clear()
         self._plots = []
+        pg.setConfigOptions(foreground=self.palette().color(QPalette.Text))
+        self._graphs.setBackground(self.palette().color(QPalette.Base))
         labels = [label for label in sorted(self._checked_labels(), key=str.lower)]
         if not labels:
             self._graphs.addLabel("Check signals in the list to plot them.")
@@ -289,48 +283,48 @@ class LogViewer(QWidget):
             plot = self._add_plot(0)
             plot.addLegend()
             for i, trace in enumerate(traces):
-                self._add_curve(plot, trace, i, symbol, name=_with_unit(trace.label, trace.unit))
+                self._add_curve(plot, trace, i, symbol, name=with_unit(trace.label, trace.unit))
             units = {trace.unit for trace in traces}
             if len(units) == 1 and "" not in units:
-                _label_unit(plot, units.pop())
+                label_unit(plot, units.pop())
             self._graphs.setMinimumHeight(0)
         else:
+            metrics = self.fontMetrics()
+            axis_width, total_height = LEFT_AXIS_WIDTH_PX, 0
             for i, trace in enumerate(traces):
                 plot = self._add_plot(i)
-                plot.setTitle(_with_unit(trace.label, trace.unit), size="9pt")
-                self._add_curve(plot, trace, i, symbol)
+                plot.setTitle(with_unit(trace.label, trace.unit), size="9pt")
+                states = _states(trace)
+                positions = state_positions(trace.values, states) if states else None
+                self._add_curve(plot, trace, i, symbol, positions)
+                height = graph_height(states)
+                plot.setMinimumHeight(height)
+                total_height += height
                 if trace.unit:
-                    _label_unit(plot, trace.unit)
-                if trace.value_names:
-                    plot.getAxis("left").setTicks(
-                        [
-                            [
-                                (value, f"{name} ({value})")
-                                for value, name in trace.value_names.items()
-                            ]
-                        ]
-                    )
-            self._graphs.setMinimumHeight(GRAPH_HEIGHT_PX * len(traces))
+                    label_unit(plot, trace.unit)
+                if states:
+                    needed = name_states(plot, states, trace.value_names, metrics)
+                    axis_width = max(axis_width, needed)
+            # The same in every graph, so the same time sits at the same place.
+            for plot in self._plots:
+                plot.getAxis("left").setWidth(axis_width)
+            self._graphs.setMinimumHeight(total_height)
         self._plots[-1].setLabel("bottom", "Time", units="s")
         self._apply_time_range()
 
     def _add_plot(self, row: int) -> pg.PlotItem:
-        plot = self._graphs.addPlot(row=row, col=0)
-        plot.showGrid(x=True, y=True, alpha=0.2)
-        plot.setDownsampling(auto=True, mode="peak")
-        plot.setClipToView(True)
-        # The same axis width in every graph, so the same time sits at the same place.
-        plot.getAxis("left").setWidth(LEFT_AXIS_WIDTH_PX)
-        if self._plots:
-            plot.setXLink(self._plots[0])
+        plot = add_plot(self._graphs, row, self._plots[0] if self._plots else None)
         self._plots.append(plot)
         return plot
 
-    def _add_curve(self, plot: pg.PlotItem, trace: Trace, index: int, symbol: dict, **options):
+    def _add_curve(
+        self, plot: pg.PlotItem, trace: Trace, index: int, symbol: dict, values=None, **options
+    ):
         color = signal_color(index)
         if symbol:
             options |= symbol | {"symbolBrush": color, "symbolPen": None}
-        plot.plot(trace.timestamps, trace.values, pen=pg.mkPen(color, width=1.5), **options)
+        values = trace.values if values is None else values
+        plot.plot(trace.timestamps, values, pen=pg.mkPen(color, width=1.5), **options)
 
     def _apply_time_range(self) -> None:
         if not self._plots:
@@ -350,13 +344,10 @@ class LogViewer(QWidget):
             plot.setAutoVisible(y=True)
 
 
-def _label_unit(plot: pg.PlotItem, unit: str) -> None:
-    # As text, not pyqtgraph's units=, which would rescale values to SI prefixes (krpm).
-    plot.setLabel("left", unit)
-
-
-def _with_unit(label: str, unit: str) -> str:
-    return f"{label} [{unit}]" if unit else label
+def _states(trace: Trace) -> list[float]:
+    if not trace.value_names or not np.isfinite(trace.values).all():
+        return []
+    return find_states(np.unique(trace.values).tolist(), trace.value_names)
 
 
 def _seconds(text: str) -> float | None:

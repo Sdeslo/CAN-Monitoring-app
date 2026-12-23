@@ -49,6 +49,8 @@ from can_monitor.database.fields import (
 from can_monitor.database.layout import multiplexer_values
 from can_monitor.ui.bit_layout import BitLayout, signal_color
 from can_monitor.ui.database_dialogs import NodesDialog, ValueTableDialog
+from can_monitor.ui.tables import LinedTableView
+from can_monitor.ui.theme import TOOLBAR_ICON_SIZE, set_icon, set_kind
 
 type AnyIndex = QModelIndex | QPersistentModelIndex
 type Item = Message | Signal
@@ -277,20 +279,15 @@ class CommitTextEdit(QPlainTextEdit):
 
 
 def make_table(model: QAbstractTableModel, widths: tuple[int, ...]) -> QTableView:
-    view = QTableView()
+    view = LinedTableView()
+    set_kind(view, "editor")
     view.setModel(model)
-    view.setSelectionBehavior(QAbstractItemView.SelectRows)
     view.setSelectionMode(QAbstractItemView.SingleSelection)
     view.setEditTriggers(
         QAbstractItemView.DoubleClicked
         | QAbstractItemView.EditKeyPressed
         | QAbstractItemView.AnyKeyPressed
     )
-    view.setWordWrap(False)
-    view.verticalHeader().hide()
-    view.verticalHeader().setDefaultSectionSize(view.fontMetrics().height() + 8)
-    view.horizontalHeader().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-    view.horizontalHeader().setStretchLastSection(True)
     for column, width in enumerate(widths):
         view.setColumnWidth(column, width)
     return view
@@ -348,11 +345,14 @@ class DatabaseEditor(QWidget):
         self._problems.itemClicked.connect(self._go_to_problem)
         self._problems.itemActivated.connect(self._go_to_problem)
         self._error = QLabel()
-        self._error.setStyleSheet("color: #e05050")
+        set_kind(self._error, "error")
         self._error.setWordWrap(True)
+        self._error.hide()
         self._message_title = QLabel()
         self._comment_title = QLabel()
         self._problems_title = QLabel()
+        for title in (self._message_title, self._comment_title, self._problems_title):
+            set_kind(title, "heading")
 
         self._build_actions()
         self._build_layout()
@@ -362,6 +362,7 @@ class DatabaseEditor(QWidget):
 
     def _build_actions(self) -> None:
         self._toolbar = QToolBar()
+        self._toolbar.setIconSize(TOOLBAR_ICON_SIZE)
 
         def action(text: str, slot, shortcut=None, tip: str = "") -> QAction:
             item = QAction(text, self)
@@ -377,8 +378,8 @@ class DatabaseEditor(QWidget):
             self._toolbar.addAction(item)
             return item
 
-        action("New", self.new_database, QKeySequence.New, "New database")
-        action("Open…", self.open_database, QKeySequence.Open, "Open a DBC file")
+        new = action("New", self.new_database, QKeySequence.New, "New database")
+        open_file = action("Open…", self.open_database, QKeySequence.Open, "Open a DBC file")
         self._save = action("Save", self.save, QKeySequence.Save)
         action("Save as…", self.save_as, QKeySequence.SaveAs)
         self._toolbar.addSeparator()
@@ -396,6 +397,17 @@ class DatabaseEditor(QWidget):
         self._toolbar.addSeparator()
         self._add_signal = action("Add signal", self._add_new_signal)
         self._delete_signal = action("Delete signal", self._remove_signal)
+        for item, icon, has_text in (
+            (new, "new", True),
+            (open_file, "open", True),
+            (self._save, "save", True),
+            (self._undo, "undo", False),
+            (self._redo, "redo", False),
+        ):
+            set_icon(item, icon)
+            if has_text:
+                button = self._toolbar.widgetForAction(item)
+                button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
 
     def _build_layout(self) -> None:
         search = QLineEdit()
@@ -424,6 +436,7 @@ class DatabaseEditor(QWidget):
         )
 
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 10, 16, 16)
         layout.addWidget(self._toolbar)
         layout.addWidget(self._error)
         layout.addWidget(splitter(Qt.Horizontal, [450, 900], left, right), 1)
@@ -481,7 +494,7 @@ class DatabaseEditor(QWidget):
         except ValueError as error:
             self._show_error(str(error))
             return False
-        self._error.clear()
+        self._show_error("")
         self._update_title()
         return True
 
@@ -494,7 +507,7 @@ class DatabaseEditor(QWidget):
     def _set_document(self, document: Document) -> None:
         self.document = document
         self._messages.document = self._signals.document = document
-        self._error.clear()
+        self._show_error("")
         self._message_view.setCurrentIndex(QModelIndex())
         self._reload()
         if document.database.messages:
@@ -505,13 +518,13 @@ class DatabaseEditor(QWidget):
     def _edit(self, item: Item, field: Field, text: str) -> None:
         try:
             self.document.set_field(item, field, text)
-            self._error.clear()
+            self._show_error("")
         except ValueError as error:
             self._show_error(f"{field.header}: {error}")
         self._reload()
 
     def _after_table_edit(self) -> None:
-        self._error.clear()
+        self._show_error("")
         self._reload()
 
     def _run_undo(self) -> None:
@@ -575,6 +588,7 @@ class DatabaseEditor(QWidget):
 
     def _show_error(self, text: str) -> None:
         self._error.setText(text)
+        self._error.setVisible(bool(text))
 
     # Showing
 

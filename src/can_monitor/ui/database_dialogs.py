@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from can_monitor.database.fields import value_names_from_rows
+from can_monitor.ui.theme import set_kind
 
 # Kept with the row so a renamed node stays the same node, with its comment and attributes.
 NODE_ROLE = Qt.UserRole
@@ -41,13 +42,11 @@ class TableDialog(QDialog):
             | QAbstractItemView.AnyKeyPressed
         )
         self.error = QLabel()
-        self.error.setStyleSheet("color: #e05050")
+        set_kind(self.error, "error")
         self.error.setWordWrap(True)
 
         title_label = QLabel(heading)
-        bold = QFont(title_label.font())
-        bold.setBold(True)
-        title_label.setFont(bold)
+        set_kind(title_label, "heading")
         top = QHBoxLayout()
         top.addWidget(title_label, 1)
         for text, tip, slot in (

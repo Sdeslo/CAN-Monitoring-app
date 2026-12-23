@@ -5,16 +5,22 @@ Kvaser CanKing. Personal use, Windows and Linux. Level: Project. Phase: explorin
 This repository is public: no databases, recordings or names from work.
 
 ## Steps (approved by the user, 2026-12-19; reordered 2026-12-20 while the hardware is on order)
-Done: monitor, database editor, log viewer (MF4/MDF, added by the user 2026-12-20). Next: DBC
-decoding in the monitor, then send, log and replay, live plots, packaging. Out for now: LIN, J1939, scripting, firmware update.
+Done: monitor, database editor, log viewer (MF4/MDF, added by the user 2026-12-20), DBC decoding in
+the monitor, live plots. Next: send, log and replay, packaging. Out for now: LIN,
+J1939, scripting, firmware update. Kvaser and PEAK support added 2026-12-22 (user); SocketCAN and
+GVRET adapters are not supported.
 
 ## Decisions
 - Python with PySide6 (user, 2026-12-19). `prototype/ui_load_test.py` kept up with a full bus while
   decoding and plotting; CAN FD used a whole CPU core. Revisit if FD at full load matters and moving
   the reader to its own process isn't enough. Delete the prototype once step 5 replaces it.
 - Own SLCAN driver instead of python-can (Claude, 2026-12-19): python-can ignores the adapter's
-  error replies, so a refused bitrate goes unnoticed, and it has no loopback. Add python-can behind
-  `buses/bus.py` if Kvaser or PEAK support is wanted.
+  error replies, so a refused bitrate goes unnoticed, and it has no loopback.
+- Kvaser and PEAK go through python-can (Claude, 2026-12-22), at least 4.7: older versions ignore
+  `listen_only` and would drive the bus. `buses/vendor.py` checks what python-can lets pass: the
+  bitrate the Kvaser channel really has, and whether it can be silent. Tested on Kvaser's virtual
+  channels, which `tests/test_vendor.py` uses when the driver is installed. A real Leaf Light v2
+  opens at every bitrate, but has not read a real bus yet; no PEAK adapter has been tried.
 - cantools reads and writes DBC files (Claude, 2026-12-20): a made-up file with comments,
   attributes, value tables, multiplexing, signal groups and environment variables came back
   complete, while canmatrix dropped the version and the database comment. The editor edits
@@ -27,6 +33,18 @@ decoding in the monitor, then send, log and replay, live plots, packaging. Out f
   asammdf's `extract_bus_logging`, which needs canmatrix or a saved file, so unsaved edits wouldn't
   show. `tests/test_logs.py` checks it against cantools frame by frame; 1M frames take about 1 s.
   Test logs are made up by `tests/conftest.py`: never commit a real recording.
+- Look (user, 2026-12-22): sidebar, light or dark like the system, all in `ui/theme.py`, on Qt's
+  Fusion style so that Windows and Linux match. No theme package: Qt's own style sheets are enough.
+  Colours come from the palette or `set_kind`, not from the screens. The monitor's table cells get no
+  style sheet rule, because they repaint 25 times a second.
+- The monitor and the Log viewer each decode with the editor's open database, unsaved edits
+  included, or with a DBC file of their own (user, 2026-12-22). The monitor does it
+  in `database/live.py` (Claude, 2026-12-22) and only for the lines on screen. Not cantools' decoding, which gives nothing
+  for an unexpected multiplexer value; `tests/test_live.py` checks it against cantools.
+  In an expanded line, a multiplexed signal keeps its last value, since it is not in every frame.
+- The monitor's lower part shows live graphs or every frame (user, 2026-12-22): the frame list stays
+  because it is the only place that shows the order of frames. `ui/graphs.py` holds what the live
+  graphs and the Log viewer share. Live graphs use 1-pixel lines: wider ones took a whole CPU core.
 - The protocol contract is `Firmware/app/slcan.h` in Sdeslo/CAN-USB-adapter. A change there changes
   `buses/slcan.py` too.
 

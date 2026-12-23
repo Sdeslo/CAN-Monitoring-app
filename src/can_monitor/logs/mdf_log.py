@@ -8,6 +8,7 @@ from asammdf import MDF
 from cantools.database import Database
 from cantools.database.can import Message, Signal
 
+from can_monitor.database.fields import physical_value_names
 from can_monitor.database.layout import signal_bits
 
 MAX_BYTES = 64
@@ -29,7 +30,8 @@ class Trace:
     unit: str
     timestamps: np.ndarray
     values: np.ndarray
-    value_names: dict[int, str] = field(default_factory=dict)
+    value_names: dict[float, str] = field(default_factory=dict)
+    """By value as plotted, after the factor and the offset."""
 
     @property
     def label(self) -> str:
@@ -283,7 +285,7 @@ def _decode_message(
                 signal.unit or "",
                 frames.timestamps[rows][mask],
                 np.asarray(physical, dtype=float),
-                {int(k): str(v) for k, v in (signal.choices or {}).items()},
+                physical_value_names(signal),
             )
         )
     return traces, short
