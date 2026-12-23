@@ -90,6 +90,28 @@ def test_one_graph_holds_every_checked_signal(window):
     assert len(viewer._plots[0].listDataItems()) == 2
 
 
+def test_rescale_shows_all_of_every_signal_even_when_the_first_one_is_shorter(window, tmp_path):
+    viewer = window.log_viewer
+    data = bytes([40, 0, 90, 0, 0, 0, 0, 0])
+    frames = [(0.0, 0x100, False, data), (0.1, 0x100, False, data)]
+    frames += [(time_s, 0x200, False, bytes([value, 0])) for time_s, value in ((0.0, 1), (9.0, 5))]
+    viewer.open_log(write_can_log(tmp_path / "uneven.mf4", frames))
+    assert not viewer.rescale.isEnabled()
+    check(viewer, "CoolantTemp (EngineData)")
+    check(viewer, "Counter (Status)")
+    first, second = viewer._plots
+    first.setXRange(0.02, 0.03)
+    second.setYRange(500, 600)
+    QApplication.processEvents()
+    viewer.rescale.trigger()
+    QApplication.processEvents()
+    for plot in viewer._plots:
+        (low, high), _ = plot.viewRange()
+        assert low <= 0 and high >= 9
+    low, high = second.viewRange()[1]
+    assert low <= 1 and high >= 5 and high < 100
+
+
 def test_each_graph_shows_its_unit_on_the_value_axis(window):
     viewer = window.log_viewer
     check(viewer, "EngineSpeed (EngineData)")

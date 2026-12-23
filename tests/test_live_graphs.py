@@ -68,6 +68,24 @@ def test_a_paused_graph_stays_still_and_has_no_hole_afterwards(graphs):
     assert [time_s for time_s, _ in curve(graphs)] == [1, 2, 3, 4]
 
 
+def test_rescale_brings_a_zoomed_graph_back_to_its_signal(graphs):
+    graphs.toggle(SPEED, [engine(1, 4000), engine(2, 8000)])
+    graphs.refresh(is_live=True)
+    assert not graphs.can_rescale
+    graphs.refresh(is_live=False)
+    plot = graphs._graphs[0].plot
+    QApplication.processEvents()
+    fitted = plot.viewRange()
+    plot.setXRange(1.4, 1.5)
+    plot.setYRange(50_000, 60_000)
+    QApplication.processEvents()
+    assert graphs.can_rescale
+    graphs.rescale()
+    QApplication.processEvents()
+    assert plot.viewRange() == [pytest.approx(axis) for axis in fitted]
+    assert plot.viewRange()[1][0] <= 1000 and plot.viewRange()[1][1] >= 2000
+
+
 def test_a_multiplexed_signal_only_has_points_from_the_frames_that_carry_it(graphs):
     def frame(time_s, selector):
         return Frame(time_s, 0x18FE_F0E5, bytes([selector, 100, 0]), 3, is_extended=True)

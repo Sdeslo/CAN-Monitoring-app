@@ -17,6 +17,7 @@ from can_monitor.ui.graphs import (
     LEFT_AXIS_WIDTH_PX,
     add_plot,
     find_states,
+    fit_values,
     graph_height,
     label_unit,
     name_states,
@@ -148,6 +149,17 @@ class LiveGraphs(QWidget):
         self._draw()
         self._show_span()
 
+    @property
+    def can_rescale(self) -> bool:
+        """While live, the graphs already fit and can't be zoomed."""
+        return bool(self._graphs) and not self._is_live
+
+    def rescale(self) -> None:
+        """Back to the last seconds and to values that fit, after a zoom or a move."""
+        for graph in self._graphs:
+            fit_values(graph.plot)
+        self._show_span()
+
     def refresh(self, is_live: bool) -> None:
         if is_live != self._is_live:
             self._is_live = is_live
@@ -215,8 +227,7 @@ class LiveGraphs(QWidget):
         for graph in self._graphs:
             graph.plot.setMouseEnabled(x=not self._is_live, y=not self._is_live)
             if self._is_live:
-                graph.plot.enableAutoRange(axis="y")
-                graph.plot.setAutoVisible(y=True)
+                fit_values(graph.plot)
 
     def _fit_axes(self) -> None:
         if not self._graphs:

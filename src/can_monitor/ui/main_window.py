@@ -259,12 +259,20 @@ class MainWindow(QMainWindow):
         self._span.addItems(SPANS_S)
         self._span.setCurrentText(DEFAULT_SPAN)
         self._span.currentTextChanged.connect(self._graphs.set_span)
+        self._rescale = QToolButton(text="Rescale")
+        self._rescale.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        set_icon(self._rescale, "rescale")
+        self._rescale.setToolTip(
+            "Fit the graphs to their signals again, after a zoom or a move.\n"
+            "Pause first (F5): live graphs always fit."
+        )
+        self._rescale.clicked.connect(self._graphs.rescale)
         self._remove_graphs = QToolButton(text="Remove all")
         self._remove_graphs.setToolTip("Remove every graph")
         self._remove_graphs.clicked.connect(self._remove_all_graphs)
         span_label = QLabel("Show the last")
         set_kind(span_label, "muted")
-        graph_controls = (span_label, self._span, self._remove_graphs)
+        graph_controls = (span_label, self._span, self._rescale, self._remove_graphs)
 
         bar = QHBoxLayout()
         for i, (text, hint, page) in enumerate(
@@ -415,6 +423,7 @@ class MainWindow(QMainWindow):
         self._refresh_count += 1
         if self._refresh_count % REFRESHES_PER_GRAPH_DRAW == 0:
             self._graphs.refresh(is_live=self._is_active() and not self._pause.isChecked())
+            self._rescale.setEnabled(self._graphs.can_rescale)
 
     def _follow_database(self) -> None:
         document = self.database_choice.document

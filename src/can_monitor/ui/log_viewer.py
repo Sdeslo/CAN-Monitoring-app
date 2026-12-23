@@ -40,6 +40,7 @@ from can_monitor.ui.graphs import (
     LEFT_AXIS_WIDTH_PX,
     add_plot,
     find_states,
+    fit_values,
     graph_height,
     label_unit,
     name_states,
@@ -76,6 +77,13 @@ class LogViewer(QWidget):
         self.database_choice.changed.connect(self._decode)
         self.database_choice.failed.connect(lambda error: self._status.setText(error))
         toolbar.addWidget(self.database_choice)
+        toolbar.addSeparator()
+        self.rescale = QAction("Rescale", self)
+        self.rescale.setToolTip("Fit the graphs to their signals again, after a zoom or a move")
+        self.rescale.triggered.connect(self._apply_time_range)
+        toolbar.addAction(self.rescale)
+        set_icon(self.rescale, "rescale")
+        toolbar.widgetForAction(self.rescale).setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
 
         self._status = QLabel("Open an MF4 or MDF log.")
         self._status.setWordWrap(True)
@@ -273,6 +281,7 @@ class LogViewer(QWidget):
         pg.setConfigOptions(foreground=self.palette().color(QPalette.Text))
         self._graphs.setBackground(self.palette().color(QPalette.Base))
         labels = [label for label in sorted(self._checked_labels(), key=str.lower)]
+        self.rescale.setEnabled(bool(labels))
         if not labels:
             self._graphs.addLabel("Check signals in the list to plot them.")
             self._graphs.setMinimumHeight(0)
@@ -327,21 +336,20 @@ class LogViewer(QWidget):
         plot.plot(trace.timestamps, values, pen=pg.mkPen(color, width=1.5), **options)
 
     def _apply_time_range(self) -> None:
+        """Shows the chosen times, or else all of every signal: fitting each graph by itself
+        would only follow the first one, since they share their time axis."""
         if not self._plots:
             return
         start, end = _seconds(self._from.text()), _seconds(self._to.text())
-        if start is None and end is None:
-            for plot in self._plots:
-                plot.enableAutoRange()
-            return
         times = [self._trace(label).timestamps for label in self._checked_labels()]
         times = [t for t in times if len(t)]
         low = start if start is not None else min((t[0] for t in times), default=0.0)
         high = end if end is not None else max((t[-1] for t in times), default=low + 1)
-        self._plots[0].setXRange(low, max(high, low + 1e-6), padding=0)
+        # Room at the edges for the first and last points, unless the user chose the times.
+        padding = None if start is None and end is None else 0
+        self._plots[0].setXRange(low, max(high, low + 1e-6), padding=padding)
         for plot in self._plots:
-            plot.enableAutoRange(axis="y")
-            plot.setAutoVisible(y=True)
+            fit_values(plot)
 
 
 def _states(trace: Trace) -> list[float]:

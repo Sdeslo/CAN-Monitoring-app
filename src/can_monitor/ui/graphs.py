@@ -30,6 +30,12 @@ def add_plot(graphs: pg.GraphicsLayoutWidget, row: int, linked_to: pg.PlotItem |
     return plot
 
 
+def fit_values(plot: pg.PlotItem) -> None:
+    """Fits the value axis to what is in view, and keeps it so until the next zoom."""
+    plot.enableAutoRange(axis="y")
+    plot.setAutoVisible(y=True)
+
+
 def find_states(present: Iterable[float], value_names: dict[float, str]) -> list[float]:
     """The values a signal takes, to be spaced evenly whatever their numbers. Empty for a signal
     that is a number, even when a few of its values have a name (255 for "not available")."""
