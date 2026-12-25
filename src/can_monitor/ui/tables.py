@@ -40,12 +40,17 @@ def format_id(frame: Frame) -> str:
 
 
 def format_kind(frame: Frame) -> str:
-    parts = ["Ext" if frame.is_extended else "Std"]
+    parts = ["Tx"] if frame.is_sent else []
+    parts.append("Ext" if frame.is_extended else "Std")
     if frame.is_remote:
         parts.append("remote")
     if frame.is_fd:
         parts.append("FD+BRS" if frame.has_bit_rate_switch else "FD")
     return " ".join(parts)
+
+
+def _row_key(frame: Frame) -> tuple[int, bool, bool]:
+    return *frame_key(frame), frame.is_sent
 
 
 class FrameTable(QAbstractTableModel):
@@ -142,6 +147,7 @@ class IdTable(FrameTable):
         "Signals",
     )
     HINTS = {
+        "Type": "Tx: sent by this app. Std or Ext: 11-bit or 29-bit ID.",
         "Time (s)": "When the last frame arrived, since the connection",
         "Delta (ms)": "Between the last two frames.\n"
         "USB delivers frames in groups, which adds a few milliseconds of error.",
@@ -155,10 +161,10 @@ class IdTable(FrameTable):
         self._graph_colors = graph_colors
         self._boxes: dict[str | None, QIcon] = {}
         self._summaries: Sequence[IdSummary] = ()
-        self._expanded: set[tuple[int, bool]] = set()
+        self._expanded: set[tuple[int, bool, bool]] = set()
         # The last value of each signal of the expanded messages: a multiplexed signal isn't in
         # every frame.
-        self._values: dict[tuple[int, bool], dict[str, str]] = {}
+        self._values: dict[tuple[int, bool, bool], dict[str, str]] = {}
         # As large as the arrows, so that every ID starts at the same place.
         blank = QPixmap(ICON_PIXELS, ICON_PIXELS)
         blank.fill(Qt.transparent)
@@ -196,8 +202,8 @@ class IdTable(FrameTable):
         if isinstance(row, SignalRow):
             self.signal_toggled.emit(row.key)
         elif isinstance(row, IdSummary) and self._has_signals(row.latest):
-            self._expanded ^= {frame_key(row.latest)}
-            self._values.pop(frame_key(row.latest), None)
+            self._expanded ^= {_row_key(row.latest)}
+            self._values.pop(_row_key(row.latest), None)
             self.set_rows(self._summaries)
 
     def is_signal(self, index: AnyIndex) -> bool:
@@ -246,10 +252,10 @@ class IdTable(FrameTable):
         return self.decoder is not None and bool(self.decoder.signal_names(frame))
 
     def _is_expanded(self, frame: Frame) -> bool:
-        return frame_key(frame) in self._expanded and self._has_signals(frame)
+        return _row_key(frame) in self._expanded and self._has_signals(frame)
 
     def _keep_values(self, frame: Frame) -> dict[str, str]:
-        values = self._values.setdefault(frame_key(frame), {})
+        values = self._values.setdefault(_row_key(frame), {})
         values.update(self.decoder.signal_values(frame, is_aligned=True))
         return values
 

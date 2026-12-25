@@ -8,13 +8,15 @@ import contextlib
 import ctypes
 import logging
 import sys
+import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 
 import can
 
-from can_monitor.buses.bus import BusError, BusSettings, Mode
+from can_monitor.buses.bus import BusError, BusSettings, Mode, SendError
 from can_monitor.core.frame import Frame
 
 KVASER = "kvaser"
@@ -22,6 +24,9 @@ PEAK = "pcan"
 READ_TIMEOUT_S = 0.05
 MAX_FRAMES_PER_READ = 2_000
 MAX_CLOCK_ERROR_S = 1.0
+# A frame reaches a working bus within milliseconds, even a busy one.
+ACKNOWLEDGE_TIMEOUT_S = 0.5
+SEND_PROBLEM_S = 2.0
 SAMPLE_POINT_PERCENT = 80
 FD_CLOCK_HZ = 80_000_000
 # CAN FD controllers can't divide their clock down to the slowest bitrates.
@@ -93,9 +98,21 @@ def list_vendor_adapters() -> list[VendorAdapter]:
 
 
 class VendorBus:
-    """Reads a python-can bus."""
+    """A python-can bus. To send, it must give back the frames that reached the bus."""
 
-    def __init__(self, bus: can.BusABC, clock: Callable[[], float] = time.time) -> None:
+    def __init__(
+        self,
+        bus: can.BusABC,
+        can_send: bool = False,
+        is_fd: bool = False,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self.can_send = can_send
+        self._is_fd = is_fd
+        self._send_lock = threading.Lock()
+        # When each frame that hasn't reached the bus yet was handed to the driver.
+        self._unconfirmed_s: deque[float] = deque()
+        self._gave_up_s: float | None = None
         self._bus = bus
         self._clock = clock
         self._clock_offset_s = 0.0
@@ -112,13 +129,74 @@ class VendorBus:
                 timeout_s = 0
                 if message.is_error_frame:
                     self.malformed_count += 1
+                elif not message.is_rx:
+                    self._confirm()
+                    frames.append(self._to_frame(message))
                 else:
                     frames.append(self._to_frame(message))
         except can.CanError as error:
             raise BusError(f"The adapter stopped: {error}") from error
+        self._give_up_on_old_frames()
         return frames
 
+    @property
+    def unconfirmed_count(self) -> int:
+        return len(self._unconfirmed_s)
+
+    @property
+    def send_problem(self) -> str:
+        if self._gave_up_s is None or time.monotonic() - self._gave_up_s > SEND_PROBLEM_S:
+            return ""
+        return "Frames don't reach the bus. No other device acknowledges, or the bitrate is wrong."
+
+    def send(self, frame: Frame) -> None:
+        if not self.can_send:
+            raise SendError("Listen only never sends.")
+        if frame.is_fd and not self._is_fd:
+            raise SendError("This connection can't send CAN FD frames.")
+        message = can.Message(
+            arbitration_id=frame.can_id,
+            data=None if frame.is_remote else frame.data,
+            dlc=frame.length,
+            is_extended_id=frame.is_extended,
+            is_remote_frame=frame.is_remote,
+            is_fd=frame.is_fd,
+            bitrate_switch=frame.has_bit_rate_switch,
+        )
+        with self._send_lock:
+            self._unconfirmed_s.append(time.monotonic())
+            try:
+                self._bus.send(message)
+            except can.CanError as error:
+                self._unconfirmed_s.pop()
+                raise SendError(f"The adapter refused the frame: {error}") from error
+
+    def _confirm(self) -> None:
+        with self._send_lock:
+            if self._unconfirmed_s:
+                self._unconfirmed_s.popleft()
+        self._gave_up_s = None
+
+    def _give_up_on_old_frames(self) -> None:
+        """Empties the driver's queue when nothing gets through. Otherwise it would all go out
+        at once, long after it was asked for, when a device finally answers."""
+        with self._send_lock:
+            now_s = time.monotonic()
+            if self._unconfirmed_s and now_s - self._unconfirmed_s[0] > ACKNOWLEDGE_TIMEOUT_S:
+                self._empty_queue()
+                self._gave_up_s = now_s
+
+    def _empty_queue(self) -> None:
+        self._unconfirmed_s.clear()
+        with contextlib.suppress(can.CanError):
+            try:
+                self._bus.flush_tx_buffer()
+            except NotImplementedError:
+                self._bus.reset()  # PEAK's way, which also drops received frames not yet read.
+
     def close(self) -> None:
+        if self.can_send and self._unconfirmed_s:
+            self._empty_queue()
         # When already unplugged, there is nothing left to close on the bus.
         with contextlib.suppress(can.CanError):
             self._bus.shutdown()
@@ -133,6 +211,7 @@ class VendorBus:
             is_remote=message.is_remote_frame,
             is_fd=message.is_fd,
             has_bit_rate_switch=message.bitrate_switch,
+            is_sent=not message.is_rx,
         )
 
     def _unix_time_s(self, adapter_time_s: float) -> float:
@@ -151,11 +230,14 @@ def open_vendor_bus(adapter: VendorAdapter, settings: BusSettings) -> VendorBus:
             f"It supports: {', '.join(mode.value for mode in adapter.modes)}."
         )
     options = _bitrate_options(adapter, settings)
+    can_send = settings.mode is not Mode.LISTEN_ONLY
+    is_fd = isinstance(options.get("timing"), can.BitTimingFd)
     try:
         bus = can.Bus(
             interface=adapter.interface,
             channel=adapter.channel,
-            listen_only=settings.mode is Mode.LISTEN_ONLY,
+            listen_only=not can_send,
+            receive_own_messages=can_send,
             **options,
         )
     except (can.CanError, ValueError, OSError) as error:
@@ -163,9 +245,8 @@ def open_vendor_bus(adapter: VendorAdapter, settings: BusSettings) -> VendorBus:
             f"{adapter.label} can't be opened. It may be unplugged, or another program may be "
             f"using it with other settings. The driver says: {error}"
         ) from error
-    opened = VendorBus(bus)
+    opened = VendorBus(bus, can_send, is_fd)
     if adapter.interface == KVASER:
-        is_fd = isinstance(options.get("timing"), can.BitTimingFd)
         actual = _kvaser_bitrate(adapter.channel, is_fd)
         # 1 %: the driver may round, as it does for 83.333 kbit/s.
         if actual is None or abs(actual - settings.bitrate) > settings.bitrate / 100:

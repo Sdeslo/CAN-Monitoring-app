@@ -132,6 +132,10 @@ QHeaderView::section {
 }
 QTableCornerButton::section { background: $surface; border: none; }
 
+QStatusBar { background: $sidebar; color: $text; border-top: 1px solid $border; }
+QStatusBar::item { border: none; }
+QStatusBar QLabel { padding: 3px 12px; }
+
 QSplitter::handle { background: transparent; }
 QSplitter::handle:hover { background: $border; }
 QScrollBar { background: transparent; }
@@ -153,6 +157,9 @@ ICONS = {
     "rescan": "M20 12a8 8 0 1 1-2.5-5.8L20 8.5M20 4v4.5h-4.5",
     "pause": "M8 5v14M16 5v14",
     "rescale": "M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5",
+    "send": "M21 3L3 10l7 3 3 7zM10 13L21 3",
+    "stop": "M7 7h10v10H7z",
+    "add": "M12 5v14M5 12h14",
     "clear": "M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13",
     "new": "M6 3h8l4 4v14H6zM14 3v4h4",
     "open": "M3 19V5h6l2 3h9v3M3 19l3-8h16l-3 8z",

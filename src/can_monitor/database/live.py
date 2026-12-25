@@ -1,4 +1,5 @@
-"""Turns one frame at a time into text such as "EngineSpeed 2500 rpm", for the monitor.
+"""Turns one frame at a time into text such as "EngineSpeed 2500 rpm", for the monitor, and values
+back into bytes, to send.
 
 Not cantools' own decoding, which gives nothing at all for a multiplexer value or a length that
 the database doesn't expect.
@@ -6,7 +7,8 @@ the database doesn't expect.
 
 import math
 import struct
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 from typing import NamedTuple
 
 from cantools.database.can import Message, Signal
@@ -18,6 +20,9 @@ from can_monitor.database.fields import physical_value_names
 SEPARATOR = "  ·  "
 MAX_DECIMALS = 6
 MAX_VALUE_WIDTH = 12
+# Numbers with more digits than any signal can hold, which would take forever to compute.
+MAX_EXPONENT = 40
+DEFAULT_CYCLE_MS = 100
 FLOAT_FORMATS = {16: ">e", 32: ">f", 64: ">d"}
 
 
@@ -25,6 +30,26 @@ class SignalKey(NamedTuple):
     can_id: int
     is_extended: bool
     name: str
+
+
+class SignalInput(NamedTuple):
+    """One signal of a frame to send."""
+
+    name: str
+    text: str
+    """Its value name if it has one, or else its number."""
+    names: list[str]
+    unit: str
+    range: str
+    is_outside: bool
+    """Of the range: allowed, because testing a device may need it."""
+
+
+class MessageTemplate(NamedTuple):
+    name: str
+    frame: Frame
+    """With the start values of the database, or else zeros."""
+    cycle_ms: int
 
 
 def frame_key(frame: Frame) -> tuple[int, bool]:
@@ -79,6 +104,23 @@ class LiveDecoder:
             return None
         return message.physical_value(message.by_name[name], frame.data)
 
+    def templates(self) -> list[MessageTemplate]:
+        """One per message, to send it."""
+        return [message.template for message in self._messages.values()]
+
+    def inputs(self, frame: Frame) -> list[SignalInput]:
+        """The signals the frame carries, with their values."""
+        message = self._messages.get(frame_key(frame))
+        if message is None or frame.is_remote:
+            return []
+        return [signal.input(raw) for signal, raw in message.raw_values(frame.data)]
+
+    def with_value(self, frame: Frame, name: str, text: str) -> Frame:
+        """The frame with one signal changed, to a value name or a number in the signal's unit.
+        Raises ValueError with a message for the user."""
+        signal = self._messages[frame_key(frame)].by_name[name]
+        return frame._replace(data=signal.insert(frame.data, signal.parse(text)))
+
     def signal_texts(self, frame: Frame) -> list[str]:
         """One per signal in the frame, such as "EngineSpeed 2500 rpm"."""
         return [f"{name} {value}" for name, value in self.signal_values(frame).items()]
@@ -101,7 +143,28 @@ class _LiveMessage:
         self.is_multiplexed = any(signal.multiplexer_ids for signal in self._signals)
         self.value_width = max((signal.width for signal in self._signals), default=0)
         self.by_name = {signal.name: signal for signal in self._signals}
+        self._message = message
         self.definition = (message.name, *(signal.definition for signal in self._signals))
+
+    @property
+    def template(self) -> MessageTemplate:
+        message = self._message
+        data = bytes(message.length)
+        for definition, signal in zip(message.signals, self._signals, strict=True):
+            start = definition.raw_initial
+            # Not the multiplexed ones, which share their bits.
+            if start and not signal.multiplexer_ids and signal.bits_needed <= 8 * len(data):
+                data = signal.insert(data, signal.to_raw(start))
+        frame = Frame(
+            time_s=0.0,
+            can_id=message.frame_id,
+            data=data,
+            length=message.length,
+            is_extended=message.is_extended_frame,
+            is_fd=message.is_fd,
+            has_bit_rate_switch=message.is_fd,
+        )
+        return MessageTemplate(self.name, frame, message.cycle_time or DEFAULT_CYCLE_MS)
 
     def raw_values(self, data: bytes) -> list[tuple["_LiveSignal", int]]:
         bits = _bits(data)
@@ -152,6 +215,12 @@ class _LiveSignal:
         self._decimals = min(MAX_DECIMALS, max(_decimals(self._scale), _decimals(self._offset)))
         self.width = self._widest()
         self.unit = signal.unit or ""
+        self._minimum, self._maximum = signal.minimum, signal.maximum
+        # DBC files write "no range" as 0 to 0.
+        self._has_range = signal.minimum != signal.maximum and None not in (
+            signal.minimum,
+            signal.maximum,
+        )
         self.physical_names = physical_value_names(signal)
         self.definition = (
             self.name,
@@ -173,6 +242,56 @@ class _LiveSignal:
         if self._is_little:
             return little >> self._start & ((1 << self._length) - 1)
         return big >> (bit_count - self.bits_needed) & ((1 << self._length) - 1)
+
+    def insert(self, data: bytes, raw: int) -> bytes:
+        """The data with the signal's bits replaced."""
+        bit_count = 8 * len(data)
+        order = "little" if self._is_little else "big"
+        shift = self._start if self._is_little else bit_count - self.bits_needed
+        mask = ((1 << self._length) - 1) << shift
+        number = int.from_bytes(data, order) & ~mask | raw << shift
+        return number.to_bytes(len(data), order)
+
+    def to_raw(self, value: int | float) -> int:
+        """The bits of a value from before the factor and the offset."""
+        if self._is_float:
+            try:
+                return int.from_bytes(struct.pack(FLOAT_FORMATS[self._length], value))
+            except OverflowError:
+                raise ValueError(f"Too large for {self._length} bits.") from None
+        value, top = round(value), 1 << self._length
+        low, high = (-(top >> 1), (top >> 1) - 1) if self._is_signed else (0, top - 1)
+        if not low <= value <= high:
+            ends = sorted((low, high), key=lambda end: end * self._scale)
+            shown = " to ".join(self._number(end) for end in ends)
+            raise ValueError(f"{self.name} can only hold {shown}{self._unit}.")
+        return value & (top - 1)
+
+    def parse(self, text: str) -> int:
+        text = text.strip()
+        for value, name in self._names.items():
+            if name.lower() == text.lower():
+                return self.to_raw(value)
+        try:
+            number = Decimal(text.replace(",", "."))
+        except InvalidOperation:
+            number = Decimal("NaN")
+        if not number.is_finite() or abs(number.adjusted()) > MAX_EXPONENT:
+            raise ValueError(f'"{text}" is not a value of {self.name}.')
+        # Exact, so that 64-bit values keep every digit.
+        value = (Fraction(number) - Fraction(str(self._offset))) / Fraction(str(self._scale))
+        return self.to_raw(float(value) if self._is_float else value)
+
+    def input(self, raw: int) -> SignalInput:
+        value, physical = self._value(raw), self.physical(raw)
+        return SignalInput(
+            self.name,
+            self._names.get(value) or self._number(value),
+            list(self._names.values()),
+            self.unit,
+            f"{self._minimum:g} to {self._maximum:g}" if self._has_range else "",
+            self._has_range and not self._minimum <= physical <= self._maximum,
+        )
 
     def text(self, raw: int, min_width: int) -> str:
         width = max(self.width, min_width)

@@ -1,7 +1,7 @@
 import pytest
 
-from can_monitor.buses.bus import BusError, BusSettings, Mode
-from can_monitor.buses.slcan import SlcanBus, parse_frame
+from can_monitor.buses.bus import BusError, BusSettings, Mode, SendError
+from can_monitor.buses.slcan import SlcanBus, format_frame, parse_frame
 from can_monitor.core.frame import Frame
 
 SETTINGS = BusSettings(bitrate=500_000, data_bitrate=2_000_000, mode=Mode.NORMAL)
@@ -57,6 +57,7 @@ class FakePort:
 )
 def test_every_kind_of_frame_is_read(line, frame):
     assert parse_frame(line, 1) == frame
+    assert format_frame(frame).encode() == line
 
 
 @pytest.mark.parametrize(
@@ -125,3 +126,38 @@ def test_a_port_that_is_not_the_adapter_fails():
     with pytest.raises(BusError, match="No answer"):
         SlcanBus(port, SETTINGS)
     assert port.is_closed
+
+
+def test_a_sent_frame_reaches_the_adapter_and_comes_back_marked():
+    port = FakePort()
+    bus = SlcanBus(port, SETTINGS, clock=lambda: 7.0)
+    bus.send(Frame(0, 0x123, b"\x0a", 1))
+    assert port.commands[-1] == b"t12310A"
+    assert bus.read() == [Frame(7.0, 0x123, b"\x0a", 1, is_sent=True)]
+    assert bus.send_problem == ""
+
+
+def test_the_adapter_giving_up_on_a_frame_is_a_send_problem_not_a_bad_frame():
+    port = FakePort(refuse=b"t12310A")
+    bus = SlcanBus(port, SETTINGS)
+    bus.send(Frame(0, 0x123, b"\x0a", 1))
+    bus.read()
+    assert "acknowledges" in bus.send_problem
+    assert bus.malformed_count == 0
+
+
+def test_listen_only_never_writes_a_frame():
+    port = FakePort()
+    bus = SlcanBus(port, BusSettings(500_000, 2_000_000, Mode.LISTEN_ONLY))
+    commands = list(port.commands)
+    with pytest.raises(SendError):
+        bus.send(Frame(0, 0x123, b"", 0))
+    assert not bus.can_send and port.commands == commands
+
+
+def test_loopback_shows_a_sent_frame_once():
+    port = FakePort()
+    bus = SlcanBus(port, BusSettings(500_000, 2_000_000, Mode.LOOPBACK))
+    bus.send(Frame(0, 0x123, b"\x0a", 1))
+    port.incoming += b"t12310A\r"
+    assert [frame.is_sent for frame in bus.read()] == [True]

@@ -6,7 +6,7 @@ This repository is public: no databases, recordings or names from work.
 
 ## Steps (approved by the user, 2026-12-19; reordered 2026-12-20 while the hardware is on order)
 Done: monitor, database editor, log viewer (MF4/MDF, added by the user 2026-12-20), DBC decoding in
-the monitor, live plots. Next: send, log and replay, packaging. Out for now: LIN,
+the monitor, live plots, send. Next: saving the send list, log and replay, packaging. Out for now: LIN,
 J1939, scripting, firmware update. Kvaser and PEAK support added 2026-12-22 (user); SocketCAN and
 GVRET adapters are not supported.
 
@@ -45,6 +45,19 @@ GVRET adapters are not supported.
 - The monitor's lower part shows live graphs or every frame (user, 2026-12-22): the frame list stays
   because it is the only place that shows the order of frames. `ui/graphs.py` holds what the live
   graphs and the Log viewer share. Live graphs use 1-pixel lines: wider ones took a whole CPU core.
+- Send tab (user, 2026-12-23): nothing goes out without a click, disconnecting ends every repeat, and
+  listen-only never sends: `can_send` is checked in the bus, not only on screen. A frame to send is
+  its ID and bytes; signals are only a view of them, so raw and DBC messages work the same.
+  `core/sender.py` keeps time on its own thread (Claude, 2026-12-23; measured on Kvaser's virtual
+  channels: within 2.5 ms of a 5 ms period). Frames come back from the bus marked `is_sent`:
+  Kvaser and PEAK confirm each one, our adapter only reports those it gives up on. Unconfirmed
+  frames are dropped after 0.5 s, so that they don't all go out late. PEAK's way of dropping them is
+  untried. Not included: counters and checksums, until a device needs them.
+- Load test (user, 2026-12-23): random frames at a chosen share of the bus time, from the same sender
+  as the repeats, which go first. `core/bus_load.py` calculates how long a frame lasts, stuff bits
+  included; the Monitor's bus load uses it too. Default IDs are high, so that a bus's own messages
+  win arbitration, and starting on anything but the simulated bus asks first: devices act on random
+  data. Kvaser's virtual channels use a whole CPU core under load, inside the driver.
 - The protocol contract is `Firmware/app/slcan.h` in Sdeslo/CAN-USB-adapter. A change there changes
   `buses/slcan.py` too.
 

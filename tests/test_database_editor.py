@@ -37,7 +37,7 @@ def test_editing_a_cell_changes_the_database_and_undo_restores_it(editor):
     assert model.setData(cell(model, 0, "Name"), "Speed")
     QApplication.processEvents()
     assert editor.document.database.messages[0].signals[0].name == "Speed"
-    assert editor.window().page_buttons.button(1).text() == "Database editor *"
+    assert editor.window().page_buttons.button(2).text() == "Database editor *"
     editor._undo.trigger()
     assert model.data(cell(model, 0, "Name")) == "EngineSpeed"
 

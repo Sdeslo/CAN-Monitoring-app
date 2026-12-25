@@ -31,6 +31,7 @@ from can_monitor.buses.slcan import (
     open_slcan_bus,
 )
 from can_monitor.buses.vendor import VendorAdapter, list_vendor_adapters, open_vendor_bus
+from can_monitor.core.bus_load import frame_time_s
 from can_monitor.core.frame import Frame
 from can_monitor.core.id_filter import IdFilter, parse_id_filter
 from can_monitor.core.session import Session, SessionState
@@ -40,6 +41,7 @@ from can_monitor.ui.database_choice import DatabaseChoice
 from can_monitor.ui.database_editor import DatabaseEditor
 from can_monitor.ui.live_graphs import DEFAULT_SPAN, SPANS_S, LiveGraphs
 from can_monitor.ui.log_viewer import LogViewer
+from can_monitor.ui.send_tab import SendTab
 from can_monitor.ui.tables import DATABASE_HEADERS, IdTable, TraceTable, make_expandable, make_view
 from can_monitor.ui.theme import set_icon, set_kind
 
@@ -50,6 +52,9 @@ SIDEBAR_WIDTH_PX = 168
 DEFAULT_BITRATE = 500_000
 SIMULATED = "simulated"
 SIMULATED_FULL = "simulated-full"
+SIMULATED_SETTINGS = BusSettings(1_000_000, 2_000_000, Mode.NORMAL)
+LOAD_HINT = "Share of the time the bus is busy, calculated from the frames seen."
+NO_BUS_LOAD = "Bus load: not connected"
 MODE_HINTS = {
     Mode.LISTEN_ONLY: "Receives without ever driving the bus, so a wrong bitrate can't disturb it.",
     Mode.NORMAL: "Takes part in the bus: acknowledges the frames it receives.",
@@ -81,6 +86,7 @@ class MainWindow(QMainWindow):
         self._frames: deque[Frame] = deque(maxlen=TRACE_MAX_FRAMES)
         self._summaries: list[IdSummary] = []
         self._rate_start = (time.monotonic(), 0)
+        self._busy_s = 0.0
 
         # Received while paused, for the tables. The graphs already have them.
         self._waiting: deque[Frame] = deque(maxlen=TRACE_MAX_FRAMES)
@@ -115,6 +121,8 @@ class MainWindow(QMainWindow):
         layout.addLayout(self._build_view_row())
         layout.addWidget(tables, 1)
         self.log_viewer = LogViewer(lambda: self.database_editor.document)
+        self.send_tab = SendTab(lambda: self.database_editor.document)
+        self.send_tab.repeating_changed.connect(self._show_repeating)
         self.pages = QStackedWidget()
         central = QWidget()
         central_layout = QHBoxLayout(central)
@@ -123,6 +131,7 @@ class MainWindow(QMainWindow):
         central_layout.addWidget(
             self._build_sidebar(
                 ("Monitor", "monitor", body),
+                ("Send", "send", self.send_tab),
                 ("Database editor", "database", self.database_editor),
                 ("Log viewer", "logs", self.log_viewer),
             )
@@ -131,6 +140,11 @@ class MainWindow(QMainWindow):
         self.database_editor.title_changed.connect(self._show_database_title)
         self.database_editor.title_changed.emit("New database")
         self.setCentralWidget(central)
+        # Below every tab: the load matters most while sending or while another tab shows.
+        self._load_label = QLabel(NO_BUS_LOAD)
+        self._load_label.setToolTip(LOAD_HINT)
+        self.statusBar().setSizeGripEnabled(False)
+        self.statusBar().addPermanentWidget(self._load_label)
 
         self._port.setFocus()
         self._list_ports()
@@ -184,6 +198,7 @@ class MainWindow(QMainWindow):
         figures = []
         for caption, hint in (
             ("Frames/s", ""),
+            ("Bus load", LOAD_HINT),
             ("IDs seen", ""),
             ("Errors", "Error frames. A count that keeps rising often means a wrong bitrate."),
         ):
@@ -200,7 +215,7 @@ class MainWindow(QMainWindow):
             layout.addWidget(figure)
             row.addWidget(card, 1)
             figures.append(figure)
-        self._rate_figure, self._ids_figure, self._errors_figure = figures
+        self._rate_figure, self._load_figure, self._ids_figure, self._errors_figure = figures
         return row
 
     def _build_connection_row(self) -> QHBoxLayout:
@@ -395,6 +410,7 @@ class MainWindow(QMainWindow):
             return
         port = self._port.currentData()
         if port in (SIMULATED, SIMULATED_FULL):
+            settings = SIMULATED_SETTINGS
             open_bus = partial(SimulatedBus, is_full_load=port == SIMULATED_FULL)
         else:
             settings = BusSettings(
@@ -409,14 +425,20 @@ class MainWindow(QMainWindow):
         start_s = time.time()
         for part in (self._ids, self._trace, self._graphs):
             part.start_s = start_s
-        self._session = Session(open_bus, self._traffic)
+        self.send_tab.load_test.is_simulated = port in (SIMULATED, SIMULATED_FULL)
+        self._session = Session(open_bus, self._traffic, settings)
 
     def _refresh(self) -> None:
         self._show_state()
         self._show_rate()
+        self.send_tab.refresh(self._session, self._load_figure.text())
         self._follow_database()
         frames, self._seen_total = self._traffic.frames_since(self._seen_total)
         self._waiting.extend(frames)
+        if self._session:
+            settings = self._session.settings
+            for frame in frames:
+                self._busy_s += frame_time_s(frame, settings.bitrate, settings.data_bitrate)
         self._graphs.record(frames)
         if not self._pause.isChecked():
             self._show_traffic()
@@ -449,7 +471,9 @@ class MainWindow(QMainWindow):
             self._show_ids()
 
     def _show_ids(self) -> None:
-        self._ids_figure.setText(f"{len(self._summaries):,}")
+        self._ids_figure.setText(
+            f"{len({(s.latest.can_id, s.latest.is_extended) for s in self._summaries}):,}"
+        )
         self._ids.set_rows([s for s in self._summaries if self._filter.accepts(s.latest.can_id)])
 
     def _show_state(self) -> None:
@@ -473,6 +497,11 @@ class MainWindow(QMainWindow):
         total = self._traffic.total
         self._rate_start = (time.monotonic(), total)
         self._rate_figure.setText(f"{(total - start_total) / elapsed_s:,.0f}")
+        # The simulated bus can go over, and rounding too.
+        load = f"{min(1.0, self._busy_s / elapsed_s):.0%}"
+        self._load_figure.setText(load)
+        self._load_label.setText(f"Bus load: {load}" if self._is_active() else NO_BUS_LOAD)
+        self._busy_s = 0.0
         errors = self._session.malformed_count if self._session else 0
         self._errors_figure.setText(f"{errors:,}")
         set_kind(self._errors_figure, "figure-error" if errors else "figure")
@@ -499,6 +528,11 @@ class MainWindow(QMainWindow):
         self._ids.forget_values()
         self._show_ids()
 
+    def _show_repeating(self, count: int) -> None:
+        """Beside the tab's name, because it goes on while another tab shows."""
+        button = self.page_buttons.button(self.pages.indexOf(self.send_tab))
+        button.setText(f"Send ({count})" if count else "Send")
+
     def _show_database_title(self, title: str) -> None:
         """The file name goes in the window title; the sidebar only says whether it's unsaved."""
         is_modified = title.endswith(" *")
@@ -506,8 +540,8 @@ class MainWindow(QMainWindow):
         text = "Database editor *" if is_modified else "Database editor"
         self.page_buttons.button(index).setText(text)
         self.setWindowTitle(f"CAN Monitor — {title}")
-        for choice in (self.database_choice, self.log_viewer.database_choice):
-            choice.show_editor_name()
+        for tab in (self, self.send_tab, self.log_viewer):
+            tab.database_choice.show_editor_name()
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if not self.database_editor.confirm_discard():

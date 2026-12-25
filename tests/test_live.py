@@ -1,4 +1,6 @@
 import random
+from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 
 import cantools
@@ -9,6 +11,7 @@ from cantools.database.conversion import LinearConversion
 
 from can_monitor.core.frame import Frame
 from can_monitor.database.document import Document
+from can_monitor.database.layout import signal_bits
 from can_monitor.database.live import LiveDecoder
 
 SAMPLE = Path(__file__).parent / "data" / "sample.dbc"
@@ -74,3 +77,67 @@ def test_values_match_cantools(byte_order):
         expected = message.decode(data)["S"]
         text = decode(Document(Database([message])), 0x100, data)[0].removeprefix("S ")
         assert float(text) == pytest.approx(expected, rel=1e-5, nan_ok=True)
+
+
+@pytest.mark.parametrize("byte_order", ["little_endian", "big_endian"])
+def test_a_written_value_is_what_cantools_reads_and_other_bits_stay(byte_order):
+    rng = random.Random(2)
+    written = 0
+    while written < 200:
+        length, start = rng.randint(1, 64), rng.randrange(64)
+        is_signed, scale = rng.random() < 0.5, rng.choice([1, 0.25, -2])
+        conversion = LinearConversion(scale, rng.choice([0, -40]), False)
+        signal = Signal("S", start, length, byte_order, is_signed, conversion=conversion)
+        try:
+            message = Message(0x100, "M", 8, [signal], strict=True)
+        except cantools.database.Error:
+            continue
+        database = Database([message])
+        document = Document()
+        document.database = database
+        decoder = LiveDecoder(document)
+        low = -(1 << length - 1) if is_signed else 0
+        raw = rng.randint(low, low + (1 << length) - 1)
+        value = Fraction(raw) * Fraction(str(scale)) + Fraction(conversion.offset)
+        before = Frame(0, 0x100, rng.randbytes(8), 8)
+        after = decoder.with_value(before, "S", f"{Decimal(value.numerator) / value.denominator:f}")
+        assert message.decode(after.data, scaling=False)["S"] == raw
+        mask = sum(1 << bit for bit in signal_bits(signal))
+        old, new = (int.from_bytes(frame.data, "little") for frame in (before, after))
+        assert old & ~mask == new & ~mask
+        written += 1
+
+
+def test_a_value_is_written_by_name_or_number_and_refused_when_it_cannot_fit():
+    decoder = LiveDecoder(Document.open(SAMPLE))
+    frame = Frame(0, 0x100, bytes(8), 8)
+    frame = decoder.with_value(frame, "Gear", "drive")
+    frame = decoder.with_value(frame, "EngineSpeed", "2500,25")
+    frame = decoder.with_value(frame, "Power", "-1.5")
+    values = {signal.name: signal.text for signal in decoder.inputs(frame)}
+    assert values == {
+        "EngineSpeed": "2500.25",
+        "CoolantTemp": "-40",
+        "Gear": "Drive",
+        "Power": "-1.5",
+    }
+    for name, text in (
+        ("EngineSpeed", "20000"),
+        ("EngineSpeed", "-1"),
+        ("Gear", "Fifth"),
+        ("Gear", "nan"),
+        ("Power", "1e39"),
+        ("Power", "1e999999999"),
+    ):
+        with pytest.raises(ValueError):
+            decoder.with_value(frame, name, text)
+
+
+def test_a_template_has_the_database_start_values_and_cycle_time():
+    decoder = LiveDecoder(Document.open(SAMPLE))
+    engine = next(t for t in decoder.templates() if t.name == "EngineData")
+    assert engine.cycle_ms == 10
+    # GenSigStartValue is before the factor and the offset.
+    assert engine.frame.data == bytes([0, 0, 40, 0, 0, 0, 0, 0])
+    fd = next(t for t in decoder.templates() if t.name == "FdBig")
+    assert fd.frame.is_fd and fd.frame.length == 64

@@ -13,3 +13,5 @@ class Frame(NamedTuple):
     is_remote: bool = False
     is_fd: bool = False
     has_bit_rate_switch: bool = False
+    is_sent: bool = False
+    """By this app, rather than received."""

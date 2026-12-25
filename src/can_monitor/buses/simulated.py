@@ -2,6 +2,7 @@
 
 import math
 import time
+from collections import deque
 
 from can_monitor.core.frame import Frame
 
@@ -16,6 +17,9 @@ class SimulatedBus:
     """A few periodic messages of every kind, or a full 1 Mbit/s bus."""
 
     malformed_count = 0
+    can_send = True
+    send_problem = ""
+    unconfirmed_count = 0
 
     def __init__(self, is_full_load: bool = False) -> None:
         if is_full_load:
@@ -32,6 +36,7 @@ class SimulatedBus:
                 (0.100, Frame(0, 0x400, b"", 32, is_fd=True, has_bit_rate_switch=True)),
                 (1.000, Frame(0, 0x7DF, b"", 8, is_remote=True)),
             ]
+        self._sent: deque[Frame] = deque()
         self._start_s = time.time()
         # Spread over their period, like messages of independent devices.
         self._next_times_s = [
@@ -42,7 +47,7 @@ class SimulatedBus:
     def read(self) -> list[Frame]:
         time.sleep(READ_PERIOD_S)
         now_s = time.time()
-        frames = []
+        frames = [self._sent.popleft() for _ in range(len(self._sent))]
         for i, (period_s, template) in enumerate(self._messages):
             while self._next_times_s[i] <= now_s and len(frames) < MAX_FRAMES_PER_READ:
                 time_s = self._next_times_s[i]
@@ -51,6 +56,9 @@ class SimulatedBus:
                 self._next_times_s[i] += period_s
         frames.sort(key=lambda frame: frame.time_s)
         return frames
+
+    def send(self, frame: Frame) -> None:
+        self._sent.append(frame._replace(time_s=time.time(), is_sent=True))
 
     def close(self) -> None:
         pass

@@ -142,3 +142,15 @@ def test_the_monitor_can_decode_with_its_own_file(window):
     assert window._ids.data(window._ids.index(0, 1)) == "EngineData"
     assert window.database_editor.document.path is None
     assert window.log_viewer.database_choice.document is window.database_editor.document
+
+
+def test_the_bus_load_shows_below_every_tab_while_connected(window):
+    assert "not connected" in window._load_label.text()
+    connect_simulated(window)
+    for i in range(window.pages.count()):
+        window.pages.setCurrentIndex(i)
+        assert window._load_label.isVisible()
+    wait_until(lambda: window._load_label.text().endswith("%"))
+    assert window._load_label.text() != "Bus load: 0%"
+    window._connect.click()
+    wait_until(lambda: "not connected" in window._load_label.text())

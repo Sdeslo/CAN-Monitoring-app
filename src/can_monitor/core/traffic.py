@@ -21,12 +21,12 @@ class IdSummary:
 
 
 class Traffic:
-    """Received frames, written by the bus thread and read by the window."""
+    """Received and sent frames, written by the bus thread and read by the window."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._trace: deque[Frame] = deque(maxlen=TRACE_MAX_FRAMES)
-        self._by_id: dict[tuple[bool, int], IdSummary] = {}
+        self._by_id: dict[tuple[bool, int, bool], IdSummary] = {}
         self._total = 0
 
     @property
@@ -39,7 +39,7 @@ class Traffic:
             for frame in frames:
                 self._trace.append(frame)
                 self._total += 1
-                key = (frame.is_extended, frame.can_id)
+                key = (frame.is_extended, frame.can_id, frame.is_sent)
                 previous = self._by_id.get(key)
                 self._by_id[key] = _summarize(previous, frame)
 
@@ -49,7 +49,7 @@ class Traffic:
             self._by_id.clear()
 
     def summaries(self) -> list[IdSummary]:
-        """One per ID, standard IDs first."""
+        """One per ID, standard IDs first. An ID both received and sent has two."""
         with self._lock:
             return [summary for _, summary in sorted(self._by_id.items(), key=lambda kv: kv[0])]
 

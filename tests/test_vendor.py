@@ -6,9 +6,10 @@ import can
 import pytest
 
 from can_monitor.buses import vendor
-from can_monitor.buses.bus import BusError, BusSettings, Mode
+from can_monitor.buses.bus import BusError, BusSettings, Mode, SendError
 from can_monitor.buses.slcan import BITRATE_COMMANDS
 from can_monitor.buses.vendor import KVASER, PEAK, VendorAdapter, VendorBus, open_vendor_bus
+from can_monitor.core.frame import Frame
 
 VIRTUAL = [a for a in vendor.list_vendor_adapters() if a.is_virtual]
 needs_kvaser = pytest.mark.skipif(len(VIRTUAL) < 2, reason="Kvaser's driver isn't installed.")
@@ -89,6 +90,7 @@ def test_peak_gets_a_bitrate_it_knows_and_listen_only_as_chosen(monkeypatch):
     # An unknown bitrate would silently become 500 kbit/s.
     assert all(options["bitrate"] in PCAN_BITRATES for options in opened)
     assert all(options["listen_only"] is True for options in opened)
+    assert not any(options["receive_own_messages"] for options in opened)
 
 
 @needs_kvaser
@@ -118,3 +120,58 @@ def test_kvaser_reports_that_another_program_set_a_different_bitrate():
     with pytest.raises(BusError, match="at 250 kbit/s, not 500 kbit/s"):
         open_vendor_bus(adapter, SETTINGS)
     other.shutdown()
+
+
+@needs_kvaser
+def test_kvaser_sends_every_kind_of_frame_and_gives_each_back_once():
+    bus = open_vendor_bus(VIRTUAL[0], SETTINGS)
+    other = open_vendor_bus(VIRTUAL[1], SETTINGS)
+    frames = [
+        Frame(0, 0x123, b"\1\2\3", 3),
+        Frame(0, 0x123, bytes(8), 8, is_extended=True),
+        Frame(0, 0x7DF, b"", 4, is_remote=True),
+        Frame(0, 0x400, bytes(range(48)), 48, is_fd=True, has_bit_rate_switch=True),
+    ]
+    for frame in frames:
+        bus.send(frame)
+    received, own = read_all(other, 4), read_all(bus, 4)
+    check_frames(received)
+    check_frames(own)
+    assert not any(f.is_sent for f in received) and all(f.is_sent for f in own)
+    assert bus.read() == [] and bus.send_problem == ""
+    bus.close()
+    other.close()
+
+
+def test_frames_nobody_acknowledges_are_reported_and_not_kept_for_later(monkeypatch):
+    class DeafBus:
+        queue = []
+
+        def send(self, message):
+            self.queue.append(message)
+
+        def recv(self, timeout):
+            return None
+
+        def flush_tx_buffer(self):
+            self.queue.clear()
+
+    monkeypatch.setattr(vendor, "ACKNOWLEDGE_TIMEOUT_S", 0.02)
+    bus = VendorBus(DeafBus(), can_send=True)
+    bus.send(Frame(0, 0x123, b"", 0))
+    bus.read()
+    assert bus.send_problem == "" and DeafBus.queue
+    time.sleep(0.1)  # Windows counts this clock in steps of 16 ms.
+    bus.read()
+    assert "acknowledges" in bus.send_problem and not DeafBus.queue
+
+
+def test_listen_only_and_classic_connections_refuse_what_they_must_not_send():
+    class Untouchable:
+        def send(self, message):
+            pytest.fail("The frame was sent.")
+
+    with pytest.raises(SendError, match="Listen only"):
+        VendorBus(Untouchable()).send(Frame(0, 0x123, b"", 0))
+    with pytest.raises(SendError, match="CAN FD"):
+        VendorBus(Untouchable(), can_send=True).send(Frame(0, 0x1, b"", 0, is_fd=True))

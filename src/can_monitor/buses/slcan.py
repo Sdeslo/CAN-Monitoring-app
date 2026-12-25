@@ -6,13 +6,14 @@ because it ignores the adapter's error replies, so a refused bitrate would go un
 
 import sys
 import time
+from collections import deque
 from collections.abc import Callable
 from typing import Protocol
 
 import serial
 from serial.tools import list_ports
 
-from can_monitor.buses.bus import BusError, BusSettings, Mode
+from can_monitor.buses.bus import BusError, BusSettings, Mode, SendError
 from can_monitor.core.frame import Frame
 
 # S7 (750 kbit/s) is missing because the adapter's clock can't produce it.
@@ -36,6 +37,8 @@ WRITE_TIMEOUT_S = 1.0
 REPLY_TIMEOUT_S = 1.0
 RECEIVE_BUFFER_BYTES = 1 << 20
 MAX_LINE_BYTES = 139
+# The adapter reports each frame it gives up on: without a new report, sending works again.
+SEND_PROBLEM_S = 2.0
 
 FD_LENGTHS = (0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64)
 HEX_DIGITS = frozenset(b"0123456789ABCDEFabcdef")
@@ -81,6 +84,16 @@ def parse_frame(line: bytes, time_s: float) -> Frame | None:
     return Frame(time_s, can_id, data, length, is_extended, is_remote, is_fd, kind == b"b")
 
 
+def format_frame(frame: Frame) -> str:
+    """One line, without its '\\r'. The frame must be valid."""
+    kind = "r" if frame.is_remote else "t"
+    if frame.is_fd:
+        kind = "b" if frame.has_bit_rate_switch else "d"
+    dlc = FD_LENGTHS.index(frame.length)
+    head = f"{kind.upper()}{frame.can_id:08X}" if frame.is_extended else f"{kind}{frame.can_id:03X}"
+    return f"{head}{dlc:X}{frame.data.hex().upper()}"
+
+
 class SlcanBus:
     def __init__(
         self, port: Port, settings: BusSettings, clock: Callable[[], float] = time.time
@@ -90,6 +103,10 @@ class SlcanBus:
         self._partial_line = b""
         self._read_time_s = clock()
         self._pending: list[Frame] = []
+        self._sent: deque[Frame] = deque()
+        self._refused_s: float | None = None
+        self._mode = settings.mode
+        self.can_send = settings.mode is not Mode.LISTEN_ONLY
         self.malformed_count = 0
         try:
             self._start(settings)
@@ -100,8 +117,32 @@ class SlcanBus:
     def read(self) -> list[Frame]:
         frames, self._pending = self._pending, []
         for line in self._read_lines():
-            self._take_frame(line, frames)
+            if line == b"\a":
+                self._refused_s = time.monotonic()
+            else:
+                self._take_frame(line, frames)
+        frames += [self._sent.popleft() for _ in range(len(self._sent))]
         return frames
+
+    # Not known, but writing to the adapter waits when the bus is behind.
+    unconfirmed_count = 0
+
+    @property
+    def send_problem(self) -> str:
+        if self._refused_s is None or time.monotonic() - self._refused_s > SEND_PROBLEM_S:
+            return ""
+        return "The adapter can't send. No other device acknowledges, or the bitrate is wrong."
+
+    def send(self, frame: Frame) -> None:
+        if not self.can_send:
+            raise SendError("Listen only never sends.")
+        try:
+            self._write(format_frame(frame))
+        except BusError as error:
+            raise SendError(str(error)) from error
+        # In loopback, the adapter itself gives it back.
+        if self._mode is not Mode.LOOPBACK:
+            self._sent.append(frame._replace(time_s=self._clock(), is_sent=True))
 
     def close(self) -> None:
         try:
@@ -154,7 +195,7 @@ class SlcanBus:
     def _take_frame(self, line: bytes, frames: list[Frame]) -> None:
         frame = parse_frame(line, self._read_time_s)
         if frame:
-            frames.append(frame)
+            frames.append(frame._replace(is_sent=self._mode is Mode.LOOPBACK))
         elif line:
             self.malformed_count += 1
 

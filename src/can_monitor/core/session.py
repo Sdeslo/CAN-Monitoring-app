@@ -3,7 +3,8 @@ import threading
 from collections.abc import Callable
 from enum import Enum
 
-from can_monitor.buses.bus import Bus, BusError
+from can_monitor.buses.bus import Bus, BusError, BusSettings
+from can_monitor.core.sender import Sender
 from can_monitor.core.traffic import Traffic
 
 logger = logging.getLogger(__name__)
@@ -20,11 +21,16 @@ class SessionState(Enum):
 class Session:
     """One connection, on its own thread: opening a serial port can block for seconds."""
 
-    def __init__(self, open_bus: Callable[[], Bus], traffic: Traffic) -> None:
+    def __init__(
+        self, open_bus: Callable[[], Bus], traffic: Traffic, settings: BusSettings
+    ) -> None:
         self._open_bus = open_bus
         self._traffic = traffic
+        self.settings = settings
         self._stop = threading.Event()
         self._bus: Bus | None = None
+        self.sender: Sender | None = None
+        """While connected in a mode that can send."""
         self.state = SessionState.CONNECTING
         self.error = ""
         self._thread = threading.Thread(target=self._run, name="can-bus", daemon=True)
@@ -33,6 +39,11 @@ class Session:
     @property
     def malformed_count(self) -> int:
         return self._bus.malformed_count if self._bus else 0
+
+    @property
+    def send_problem(self) -> str:
+        sender = self.sender
+        return (sender.problem or self._bus.send_problem) if sender else ""
 
     def request_stop(self) -> None:
         self._stop.set()
@@ -44,11 +55,17 @@ class Session:
     def _run(self) -> None:
         try:
             self._bus = self._open_bus()
+            bus = self._bus
+            sender = Sender(bus.send, lambda: bus.unconfirmed_count) if bus.can_send else None
             try:
+                self.sender = sender
                 self.state = SessionState.CONNECTED
                 while not self._stop.is_set():
                     self._traffic.add(self._bus.read())
             finally:
+                self.sender = None
+                if sender:
+                    sender.close()
                 self._bus.close()
             self.state = SessionState.CLOSED
         except BusError as error:
