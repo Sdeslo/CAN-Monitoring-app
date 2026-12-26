@@ -6,8 +6,8 @@ This repository is public: no databases, recordings or names from work.
 
 ## Steps (approved by the user, 2026-12-19; reordered 2026-12-20 while the hardware is on order)
 Done: monitor, database editor, log viewer (MF4/MDF, added by the user 2026-12-20), DBC decoding in
-the monitor, live plots, send. Next: saving the send list, log and replay, packaging. Out for now: LIN,
-J1939, scripting, firmware update. Kvaser and PEAK support added 2026-12-22 (user); SocketCAN and
+the monitor, live plots, send, device settings (termination and firmware update, added by the user
+2026-12-25), recording to a log (user, 2026-12-25). Next: saving the send list, replay, packaging. Out for now: LIN, J1939, scripting. Kvaser and PEAK support added 2026-12-22 (user); SocketCAN and
 GVRET adapters are not supported.
 
 ## Decisions
@@ -58,6 +58,20 @@ GVRET adapters are not supported.
   included; the Monitor's bus load uses it too. Default IDs are high, so that a bus's own messages
   win arbitration, and starting on anything but the simulated bus asks first: devices act on random
   data. Kvaser's virtual channels use a whole CPU core under load, inside the driver.
+- Recording (user, 2026-12-25): the bus thread writes every frame to a nameless temporary file
+  (`core/recording.py`) and the format is chosen when saving, so one recording can be saved raw and
+  decoded. The cost: a crash of the app loses a recording that was not saved. `logs/export.py`
+  writes MF4 and CSV itself, in chunks so that long recordings fit in memory; ASC and BLF go through
+  python-can. Raw MF4 uses the ASAM bus logging names; `tests/test_recording.py` reads the files
+  back with python-can. Times are the PC's, since the adapter gives none.
+- Device settings (user, 2026-12-25), for our own adapter only. The termination can't be read back, so
+  the tab says when it was last switched, not what it is. The adapter answers every error with the
+  same `\a`, so `buses/slcan.py` puts the command between two `V` to know which one was refused.
+- Firmware updates go through ST's STM32CubeProgrammer (Claude, 2026-12-25), not dfu-util or a USB
+  library: on Windows the chip's bootloader needs ST's driver, which comes with it.
+  `buses/firmware_update.py` refuses files that write outside the program memory (option bytes and
+  one-time memory can be permanent), other chips, and more than one board in update mode. Never
+  loosen these. Not yet tried on a real board: its messages come from the tool's own text files.
 - The protocol contract is `Firmware/app/slcan.h` in Sdeslo/CAN-USB-adapter. A change there changes
   `buses/slcan.py` too.
 

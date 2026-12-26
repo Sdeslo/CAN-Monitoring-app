@@ -37,6 +37,11 @@ class Session:
         self._thread.start()
 
     @property
+    def bus(self) -> Bus | None:
+        """While connected."""
+        return self._bus if self.state is SessionState.CONNECTED else None
+
+    @property
     def malformed_count(self) -> int:
         return self._bus.malformed_count if self._bus else 0
 

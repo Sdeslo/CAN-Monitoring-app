@@ -12,3 +12,10 @@ uv run can-monitor
 ```
 
 On Linux, your user needs access to serial ports (on Debian and Ubuntu, the `dialout` group).
+
+The Monitor can record the traffic and save it as MF4, CSV, ASC or BLF, raw or, for MF4 and CSV,
+decoded with a DBC file.
+
+Updating the CAN-USB-adapter's firmware from the app needs ST's
+[STM32CubeProgrammer](https://www.st.com/en/development-tools/stm32cubeprog.html), and on Linux its
+udev rules too. This is not yet tested on a real adapter.

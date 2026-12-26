@@ -104,6 +104,16 @@ class LiveDecoder:
             return None
         return message.physical_value(message.by_name[name], frame.data)
 
+    def physical_values(self, frame: Frame) -> dict[str, float]:
+        """Of the signals the frame carries."""
+        message = self._messages.get(frame_key(frame))
+        if message is None or frame.is_remote:
+            return {}
+        return {s.name: s.physical(raw) for s, raw in message.raw_values(frame.data)}
+
+    def unit(self, frame: Frame, name: str) -> str:
+        return self._messages[frame_key(frame)].by_name[name].unit
+
     def templates(self) -> list[MessageTemplate]:
         """One per message, to send it."""
         return [message.template for message in self._messages.values()]

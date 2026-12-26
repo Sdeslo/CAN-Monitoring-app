@@ -5,6 +5,7 @@ because it ignores the adapter's error replies, so a refused bitrate would go un
 """
 
 import sys
+import threading
 import time
 from collections import deque
 from collections.abc import Callable
@@ -39,6 +40,13 @@ RECEIVE_BUFFER_BYTES = 1 << 20
 MAX_LINE_BYTES = 139
 # The adapter reports each frame it gives up on: without a new report, sending works again.
 SEND_PROBLEM_S = 2.0
+# Long enough for a refusal to arrive.
+RESTART_TIMEOUT_S = 0.5
+NO_TERMINATION = "The adapter refused. Its firmware may be too old to switch the termination."
+NO_UPDATE_MODE = (
+    "The adapter refused. Its firmware may be too old to restart in update mode: hold its BOOT0 "
+    "button while plugging it in, then try again."
+)
 
 FD_LENGTHS = (0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64)
 HEX_DIGITS = frozenset(b"0123456789ABCDEFabcdef")
@@ -60,6 +68,11 @@ def list_adapter_ports() -> list[tuple[str, str]]:
         list_ports.comports(), key=lambda p: ((p.vid, p.pid) != ADAPTER_USB_ID, p.device)
     )
     return [(p.device, p.description) for p in ports]
+
+
+def adapter_port_names() -> set[str]:
+    """Only the ports with the adapter's own USB ID."""
+    return {p.device for p in list_ports.comports() if (p.vid, p.pid) == ADAPTER_USB_ID}
 
 
 def parse_frame(line: bytes, time_s: float) -> Frame | None:
@@ -94,32 +107,136 @@ def format_frame(frame: Frame) -> str:
     return f"{head}{dlc:X}{frame.data.hex().upper()}"
 
 
+class _Link:
+    """Lines to and from the adapter."""
+
+    def __init__(self, port: Port, clock: Callable[[], float] = time.time) -> None:
+        self._port = port
+        self._clock = clock
+        self._partial_line = b""
+        # Two threads may write: the one that sends frames and the one that changes a setting.
+        self._write_lock = threading.Lock()
+        self.read_time_s = clock()
+        self.overlong_count = 0
+
+    def identify(self) -> None:
+        """Closes the channel and checks that this is the adapter. Raises BusError."""
+        # The empty line ends whatever another program left half-written. Old frames must be
+        # read out before asking anything: the adapter drops a reply it has no room for.
+        self.write("\rC")
+        deadline_s = time.monotonic() + REPLY_TIMEOUT_S
+        while self._receive() and time.monotonic() < deadline_s:
+            pass
+        self._partial_line = b""
+        self.write("V")
+        self.wait_for_version(lambda line: None)
+
+    def wait_for_version(self, take_line: Callable[[bytes], None]) -> bool:
+        """Waits for the answer to V, which comes after the answers to the commands before it.
+        True if the adapter reported an error meanwhile."""
+        has_error = False
+        deadline_s = time.monotonic() + REPLY_TIMEOUT_S
+        while time.monotonic() < deadline_s:
+            has_version = False
+            for line in self.read_lines():
+                if line == b"\a":
+                    has_error = True
+                elif line.startswith(b"V"):
+                    has_version = True
+                else:
+                    take_line(line)
+            if has_version:
+                return has_error
+        raise BusError("No answer. Check that this port is the CAN adapter.")
+
+    def read_lines(self) -> list[bytes]:
+        # An error reply is a lone '\a' without '\r'; make it a line of its own.
+        text = self._partial_line + self._receive().replace(b"\a", b"\a\r")
+        *lines, self._partial_line = text.split(b"\r")
+        if len(self._partial_line) > MAX_LINE_BYTES:
+            self._partial_line = b""
+            self.overlong_count += 1
+        return lines
+
+    def write(self, text: str) -> None:
+        try:
+            with self._write_lock:
+                self._port.write(f"{text}\r".encode("ascii"))
+        except (OSError, serial.SerialException) as error:
+            raise BusError("The adapter does not accept commands.") from error
+
+    def close(self) -> None:
+        try:
+            self.write("C")
+        except BusError:
+            pass  # Already unplugged: there is nothing left to close on the bus.
+        finally:
+            self._port.close()
+
+    def _receive(self) -> bytes:
+        try:
+            data = self._port.read(1)
+            if data:
+                data += self._port.read(self._port.in_waiting)
+        except (OSError, serial.SerialException) as error:
+            raise BusError("The connection to the adapter was lost.") from error
+        self.read_time_s = self._clock()
+        return data
+
+
+class _TerminationAnswer:
+    """The adapter only answers an error, and gives up on frames with the same one. An error
+    between the answers to two V can only be about the command between them."""
+
+    def __init__(self) -> None:
+        self.is_refused = False
+        self.is_complete = threading.Event()
+        self._version_count = 0
+
+    def take(self, line: bytes) -> bool:
+        if line == b"\a" and self._version_count == 1:
+            self.is_refused = True
+            return True
+        if line.startswith(b"V"):
+            self._version_count += 1
+            if self._version_count == 2:
+                self.is_complete.set()
+            return True
+        return False
+
+
 class SlcanBus:
     def __init__(
         self, port: Port, settings: BusSettings, clock: Callable[[], float] = time.time
     ) -> None:
-        self._port = port
+        self._link = _Link(port, clock)
         self._clock = clock
-        self._partial_line = b""
-        self._read_time_s = clock()
         self._pending: list[Frame] = []
         self._sent: deque[Frame] = deque()
         self._refused_s: float | None = None
+        self._answer: _TerminationAnswer | None = None
         self._mode = settings.mode
         self.can_send = settings.mode is not Mode.LISTEN_ONLY
-        self.malformed_count = 0
+        self._damaged_count = 0
         try:
             self._start(settings)
         except BaseException:
             self.close()
             raise
 
+    @property
+    def malformed_count(self) -> int:
+        return self._damaged_count + self._link.overlong_count
+
     def read(self) -> list[Frame]:
         frames, self._pending = self._pending, []
-        for line in self._read_lines():
+        for line in self._link.read_lines():
+            answer = self._answer
+            if answer and answer.take(line):
+                continue
             if line == b"\a":
                 self._refused_s = time.monotonic()
-            else:
+            elif not line.startswith(b"V"):
                 self._take_frame(line, frames)
         frames += [self._sent.popleft() for _ in range(len(self._sent))]
         return frames
@@ -137,95 +254,86 @@ class SlcanBus:
         if not self.can_send:
             raise SendError("Listen only never sends.")
         try:
-            self._write(format_frame(frame))
+            self._link.write(format_frame(frame))
         except BusError as error:
             raise SendError(str(error)) from error
         # In loopback, the adapter itself gives it back.
         if self._mode is not Mode.LOOPBACK:
             self._sent.append(frame._replace(time_s=self._clock(), is_sent=True))
 
-    def close(self) -> None:
+    def set_termination(self, is_enabled: bool) -> None:
+        """Waits for the answer, which another thread must read meanwhile. Raises BusError."""
+        answer = self._answer = _TerminationAnswer()
         try:
-            self._port.write(b"C\r")
-        except (OSError, serial.SerialException):
-            pass  # Already unplugged: there is nothing left to close on the bus.
+            self._link.write(f"V\r{_termination_command(is_enabled)}\rV")
+            if not answer.is_complete.wait(REPLY_TIMEOUT_S):
+                raise BusError("The adapter did not answer.")
         finally:
-            self._port.close()
+            self._answer = None
+        if answer.is_refused:
+            raise BusError(NO_TERMINATION)
+
+    def close(self) -> None:
+        self._link.close()
 
     def _start(self, settings: BusSettings) -> None:
-        # The empty line ends whatever another program left half-written. Old frames must be
-        # read out before asking anything: the adapter drops a reply it has no room for.
-        self._write("\rC")
-        self._discard_until_quiet()
-        self._write("V")
-        self._wait_for_version([])
-
-        self._write(
+        self._link.identify()
+        self._link.write(
             f"{BITRATE_COMMANDS[settings.bitrate]}\r"
             f"{DATA_BITRATE_COMMANDS[settings.data_bitrate]}\r"
             f"{OPEN_COMMANDS[settings.mode]}\rV"
         )
-        if self._wait_for_version(self._pending):
+        if self._link.wait_for_version(lambda line: self._take_frame(line, self._pending)):
             raise BusError("The adapter refused these settings.")
 
-    def _discard_until_quiet(self) -> None:
-        deadline_s = time.monotonic() + REPLY_TIMEOUT_S
-        while self._receive() and time.monotonic() < deadline_s:
-            pass
-        self._partial_line = b""
-
-    def _wait_for_version(self, frames: list[Frame]) -> bool:
-        """Waits for the answer to V, which comes after the answers to the commands before it.
-        True if the adapter reported an error meanwhile."""
-        has_error = False
-        deadline_s = time.monotonic() + REPLY_TIMEOUT_S
-        while time.monotonic() < deadline_s:
-            has_version = False
-            for line in self._read_lines():
-                if line == b"\a":
-                    has_error = True
-                elif line.startswith(b"V"):
-                    has_version = True
-                else:
-                    self._take_frame(line, frames)
-            if has_version:
-                return has_error
-        raise BusError("No answer. Check that this port is the CAN adapter.")
-
     def _take_frame(self, line: bytes, frames: list[Frame]) -> None:
-        frame = parse_frame(line, self._read_time_s)
+        frame = parse_frame(line, self._link.read_time_s)
         if frame:
             frames.append(frame._replace(is_sent=self._mode is Mode.LOOPBACK))
         elif line:
-            self.malformed_count += 1
+            self._damaged_count += 1
 
-    def _read_lines(self) -> list[bytes]:
-        # An error reply is a lone '\a' without '\r'; make it a line of its own.
-        text = self._partial_line + self._receive().replace(b"\a", b"\a\r")
-        *lines, self._partial_line = text.split(b"\r")
-        if len(self._partial_line) > MAX_LINE_BYTES:
-            self._partial_line = b""
-            self.malformed_count += 1
-        return lines
 
-    def _receive(self) -> bytes:
-        try:
-            data = self._port.read(1)
-            if data:
-                data += self._port.read(self._port.in_waiting)
-        except (OSError, serial.SerialException) as error:
-            raise BusError("The connection to the adapter was lost.") from error
-        self._read_time_s = self._clock()
-        return data
+def _termination_command(is_enabled: bool) -> str:
+    return "term1" if is_enabled else "term0"
 
-    def _write(self, text: str) -> None:
-        try:
-            self._port.write(f"{text}\r".encode("ascii"))
-        except (OSError, serial.SerialException) as error:
-            raise BusError("The adapter does not accept commands.") from error
+
+def set_termination(port_name: str, is_enabled: bool) -> None:
+    """For an adapter that is not connected: its channel stays closed. Raises BusError."""
+    link = _Link(_open_port(port_name))
+    try:
+        link.identify()
+        link.write(f"{_termination_command(is_enabled)}\rV")
+        if link.wait_for_version(lambda line: None):
+            raise BusError(NO_TERMINATION)
+    finally:
+        link.close()
+
+
+def restart_in_update_mode(port_name: str) -> None:
+    """The adapter leaves this port and comes back as a USB bootloader, without its firmware
+    running. Raises BusError if it refuses."""
+    link = _Link(_open_port(port_name))
+    try:
+        link.identify()
+        link.write("boot")
+        deadline_s = time.monotonic() + RESTART_TIMEOUT_S
+        while time.monotonic() < deadline_s:
+            try:
+                lines = link.read_lines()
+            except BusError:
+                return  # It has left the port already.
+            if b"\a" in lines:
+                raise BusError(NO_UPDATE_MODE)
+    finally:
+        link.close()
 
 
 def open_slcan_bus(port_name: str, settings: BusSettings) -> SlcanBus:
+    return SlcanBus(_open_port(port_name), settings)
+
+
+def _open_port(port_name: str) -> serial.Serial:
     try:
         port = serial.Serial(port_name, timeout=READ_TIMEOUT_S, write_timeout=WRITE_TIMEOUT_S)
         if sys.platform == "win32":
@@ -234,4 +342,4 @@ def open_slcan_bus(port_name: str, settings: BusSettings) -> SlcanBus:
         raise BusError(
             f"{port_name} can't be opened. It may be unplugged or used by another program."
         ) from error
-    return SlcanBus(port, settings)
+    return port

@@ -1,5 +1,10 @@
+import threading
+import time
+from contextlib import nullcontext
+
 import pytest
 
+from can_monitor.buses import slcan
 from can_monitor.buses.bus import BusError, BusSettings, Mode, SendError
 from can_monitor.buses.slcan import SlcanBus, format_frame, parse_frame
 from can_monitor.core.frame import Frame
@@ -161,3 +166,76 @@ def test_loopback_shows_a_sent_frame_once():
     bus.send(Frame(0, 0x123, b"\x0a", 1))
     port.incoming += b"t12310A\r"
     assert [frame.is_sent for frame in bus.read()] == [True]
+
+
+class ReadThread:
+    """Reads the bus like the session does while another thread waits for an answer."""
+
+    def __init__(self, bus: SlcanBus) -> None:
+        self._bus = bus
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run)
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            self._bus.read()
+            time.sleep(0.001)
+
+    def __enter__(self) -> None:
+        self._thread.start()
+
+    def __exit__(self, *_) -> None:
+        self._stop.set()
+        self._thread.join()
+
+
+def test_the_termination_can_be_switched_while_connected():
+    port = FakePort()
+    bus = SlcanBus(port, SETTINGS)
+    with ReadThread(bus):
+        bus.set_termination(True)
+        bus.set_termination(False)
+    assert [c for c in port.commands if c.startswith(b"term")] == [b"term1", b"term0"]
+    assert bus.malformed_count == 0
+
+
+def test_a_refused_termination_is_not_mistaken_for_a_frame_that_was_not_sent():
+    port = FakePort(refuse=b"term1")
+    bus = SlcanBus(port, SETTINGS)
+    with ReadThread(bus), pytest.raises(BusError, match="refused"):
+        bus.set_termination(True)
+    assert bus.send_problem == ""
+
+
+def test_a_frame_that_was_not_sent_is_not_mistaken_for_a_refused_termination():
+    port = FakePort(refuse=b"t1230")
+    bus = SlcanBus(port, SETTINGS)
+    bus.send(Frame(0, 0x123, b"", 0))
+    with ReadThread(bus):
+        bus.set_termination(True)
+    assert "acknowledges" in bus.send_problem
+
+
+@pytest.mark.parametrize("refuse", [None, b"term1"])
+def test_the_termination_can_be_switched_without_opening_the_channel(monkeypatch, refuse):
+    port = FakePort(refuse=refuse)
+    monkeypatch.setattr(slcan, "_open_port", lambda name: port)
+    with pytest.raises(BusError, match="refused") if refuse else nullcontext():
+        slcan.set_termination("COM5", True)
+    assert port.commands == [b"", b"C", b"V", b"term1", b"V", b"C"]
+    assert port.is_closed
+
+
+def test_update_mode_is_only_asked_of_the_adapter(monkeypatch):
+    port = FakePort(is_silent=True)
+    monkeypatch.setattr(slcan, "_open_port", lambda name: port)
+    with pytest.raises(BusError, match="No answer"):
+        slcan.restart_in_update_mode("COM5")
+    assert b"boot" not in port.commands
+
+
+def test_an_adapter_with_older_firmware_refuses_update_mode(monkeypatch):
+    port = FakePort(refuse=b"boot")
+    monkeypatch.setattr(slcan, "_open_port", lambda name: port)
+    with pytest.raises(BusError, match="BOOT0"):
+        slcan.restart_in_update_mode("COM5")

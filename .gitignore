@@ -12,6 +12,7 @@ build/
 *.sym
 *.asc
 *.blf
+*.csv
 *.mf4
 *.mdf
 *.dat

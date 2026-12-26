@@ -39,8 +39,10 @@ from can_monitor.core.traffic import TRACE_MAX_FRAMES, IdSummary, Traffic
 from can_monitor.database.live import LiveDecoder, SignalKey
 from can_monitor.ui.database_choice import DatabaseChoice
 from can_monitor.ui.database_editor import DatabaseEditor
+from can_monitor.ui.device_settings import DeviceSettings
 from can_monitor.ui.live_graphs import DEFAULT_SPAN, SPANS_S, LiveGraphs
 from can_monitor.ui.log_viewer import LogViewer
+from can_monitor.ui.recorder import Recorder
 from can_monitor.ui.send_tab import SendTab
 from can_monitor.ui.tables import DATABASE_HEADERS, IdTable, TraceTable, make_expandable, make_view
 from can_monitor.ui.theme import set_icon, set_kind
@@ -111,6 +113,7 @@ class MainWindow(QMainWindow):
         self.database_choice.failed.connect(
             lambda error: QMessageBox.warning(self, "Decode with", error)
         )
+        self.recorder = Recorder(self._traffic, lambda: self.database_choice.document)
         body = QWidget()
         layout = QVBoxLayout(body)
         layout.setContentsMargins(16, 14, 16, 16)
@@ -123,6 +126,9 @@ class MainWindow(QMainWindow):
         self.log_viewer = LogViewer(lambda: self.database_editor.document)
         self.send_tab = SendTab(lambda: self.database_editor.document)
         self.send_tab.repeating_changed.connect(self._show_repeating)
+        self.device_settings = DeviceSettings()
+        self.device_settings.busy_changed.connect(self._update_controls)
+        self.device_settings.adapters_changed.connect(self._list_ports)
         self.pages = QStackedWidget()
         central = QWidget()
         central_layout = QHBoxLayout(central)
@@ -134,6 +140,7 @@ class MainWindow(QMainWindow):
                 ("Send", "send", self.send_tab),
                 ("Database editor", "database", self.database_editor),
                 ("Log viewer", "logs", self.log_viewer),
+                ("Device settings", "device", self.device_settings),
             )
         )
         central_layout.addWidget(self.pages, 1)
@@ -190,6 +197,7 @@ class MainWindow(QMainWindow):
         row = QHBoxLayout()
         row.addWidget(self._state_dot)
         row.addWidget(self._state_label, 1)
+        row.addWidget(self.recorder)
         return row
 
     def _build_figures_row(self) -> QHBoxLayout:
@@ -349,9 +357,10 @@ class MainWindow(QMainWindow):
         set_kind(label, "muted")
         row.addWidget(label)
         row.addWidget(self.database_choice)
-        for action, icon in ((self._pause, "pause"), (clear, "clear")):
+        set_icon(self._pause, "pause")
+        set_icon(clear, "clear")
+        for action in (self.recorder.action, self._pause, clear):
             self.addAction(action)
-            set_icon(action, icon)
             button = QToolButton()
             button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
             button.setDefaultAction(action)
@@ -383,11 +392,15 @@ class MainWindow(QMainWindow):
             SessionState.CONNECTED,
         )
 
+    def _is_connected(self) -> bool:
+        return self._session is not None and self._session.state is SessionState.CONNECTED
+
     def _update_controls(self) -> None:
         is_active = self._is_active()
+        is_busy = self.device_settings.is_busy
         is_simulated = self._port.currentData() in (SIMULATED, SIMULATED_FULL)
         for widget in (self._port, self._rescan):
-            widget.setEnabled(not is_active)
+            widget.setEnabled(not is_active and not is_busy)
         for widget in (self._bitrate, self._data_bitrate, self._mode):
             widget.setEnabled(not is_active and not is_simulated)
         adapter = self._port.currentData()
@@ -400,7 +413,9 @@ class MainWindow(QMainWindow):
             is_supported = not is_vendor or mode in adapter.modes
             self._mode.model().item(i).setEnabled(is_supported)
         self._connect.setText("Disconnect" if is_active else "Connect")
-        self._connect.setEnabled(True)
+        self._connect.setEnabled(not is_busy)
+        is_ours = isinstance(adapter, str) and not is_simulated
+        self.device_settings.set_adapter(adapter if is_ours else None, self._port.currentText())
 
     def _toggle_connection(self) -> None:
         if self._is_active():
@@ -431,7 +446,9 @@ class MainWindow(QMainWindow):
     def _refresh(self) -> None:
         self._show_state()
         self._show_rate()
+        self.recorder.refresh(self._is_connected())
         self.send_tab.refresh(self._session, self._load_figure.text())
+        self.device_settings.refresh(self._session)
         self._follow_database()
         frames, self._seen_total = self._traffic.frames_since(self._seen_total)
         self._waiting.extend(frames)
@@ -544,9 +561,16 @@ class MainWindow(QMainWindow):
             tab.database_choice.show_editor_name()
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        if not self.database_editor.confirm_discard():
+        if self.device_settings.is_flashing:
+            QMessageBox.information(
+                self, "Update in progress", "Wait until the adapter's firmware is updated."
+            )
+            event.ignore()
+            return
+        if not self.recorder.confirm_discard() or not self.database_editor.confirm_discard():
             event.ignore()
             return
         if self._session:
             self._session.stop()
+        self.recorder.close_recording()
         super().closeEvent(event)

@@ -1,10 +1,11 @@
 import threading
 from collections import deque
-from collections.abc import Iterable
+from collections.abc import Collection
 from dataclasses import dataclass
 from itertools import islice
 
 from can_monitor.core.frame import Frame
+from can_monitor.core.recording import Recording
 
 TRACE_MAX_FRAMES = 10_000
 PERIOD_SMOOTHING = 0.1
@@ -28,13 +29,17 @@ class Traffic:
         self._trace: deque[Frame] = deque(maxlen=TRACE_MAX_FRAMES)
         self._by_id: dict[tuple[bool, int, bool], IdSummary] = {}
         self._total = 0
+        self.recording: Recording | None = None
 
     @property
     def total(self) -> int:
         """Frames since the start. Not reset by clear()."""
         return self._total
 
-    def add(self, frames: Iterable[Frame]) -> None:
+    def add(self, frames: Collection[Frame]) -> None:
+        recording = self.recording
+        if recording and frames:
+            recording.add(frames)
         with self._lock:
             for frame in frames:
                 self._trace.append(frame)
