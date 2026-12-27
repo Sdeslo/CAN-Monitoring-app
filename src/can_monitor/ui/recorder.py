@@ -242,13 +242,13 @@ class Recorder(QWidget):
             self.action.setText("Stop" if is_running else "Record")
             set_icon(self.action, "stop" if is_running else "record")
         self.action.setEnabled(is_connected)
-        self.action.setToolTip(
-            "Stop recording and save (Ctrl+R)"
-            if is_running
-            else RECORD_HINT
-            if is_connected
-            else "Connect first, then record."
-        )
+        if is_running:
+            hint = "Stop recording and save (Ctrl+R)"
+        elif is_connected:
+            hint = RECORD_HINT
+        else:
+            hint = "Connect first, then record."
+        self.action.setToolTip(hint)
         self._save.setVisible(self._recording is not None and not is_running)
 
 

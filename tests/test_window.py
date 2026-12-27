@@ -8,7 +8,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication
 
-from can_monitor.buses.bus import BusError, Mode
+from can_monitor.buses.bus import BusError, BusHealth, BusState, LineError, Mode
+from can_monitor.buses.simulated import SimulatedBus
 from can_monitor.buses.vendor import VendorAdapter
 from can_monitor.database.fields import SIGNAL_FIELDS
 from can_monitor.ui import main_window
@@ -154,3 +155,20 @@ def test_the_bus_load_shows_below_every_tab_while_connected(window):
     assert window._load_label.text() != "Bus load: 0%"
     window._connect.click()
     wait_until(lambda: "not connected" in window._load_label.text())
+
+
+def test_bus_errors_are_explained_while_they_last(window, monkeypatch):
+    monkeypatch.setattr(
+        SimulatedBus, "health", BusHealth(BusState.PASSIVE, LineError.NO_ACK, 128, 0, 7)
+    )
+    connect_simulated(window)
+    window._refresh()
+    assert window._bus_figure.text() == "Passive"
+    assert "acknowledges" in window._state_label.text()
+    wait_until(lambda: window._errors_figure.text() == "7")
+    monkeypatch.setattr(SimulatedBus, "health", BusHealth(BusState.OK, LineError.NONE, 0, 0, 7))
+    window._refresh()
+    assert window._bus_figure.text() == "OK"
+    assert window._state_label.text() == "Connected: Simulated bus"
+    window._connect.click()
+    wait_until(lambda: window._bus_figure.text() == "—")

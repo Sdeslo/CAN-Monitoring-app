@@ -22,11 +22,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from can_monitor.buses.bus import BusSettings, Mode
+from can_monitor.buses.bus import BusHealth, BusSettings, BusState, Mode
 from can_monitor.buses.simulated import SimulatedBus
 from can_monitor.buses.slcan import (
     BITRATE_COMMANDS,
     DATA_BITRATE_COMMANDS,
+    NothingHeard,
     list_adapter_ports,
     open_slcan_bus,
 )
@@ -37,7 +38,7 @@ from can_monitor.core.id_filter import IdFilter, parse_id_filter
 from can_monitor.core.session import Session, SessionState
 from can_monitor.core.traffic import TRACE_MAX_FRAMES, IdSummary, Traffic
 from can_monitor.database.live import LiveDecoder, SignalKey
-from can_monitor.ui.autodetect import Autodetect
+from can_monitor.ui.autodetect import NOTHING_HEARD, Autodetect
 from can_monitor.ui.database_choice import DatabaseChoice
 from can_monitor.ui.database_editor import DatabaseEditor
 from can_monitor.ui.device_settings import DeviceSettings
@@ -65,6 +66,25 @@ MODE_HINTS = {
 }
 
 
+ERRORS_HINT = (
+    "Error frames, damaged data, and received frames the adapter had no room for.\n"
+    "A count that keeps rising often means a wrong bitrate."
+)
+NO_BUS_STATE = "Only our own adapter tells, while connected and with recent firmware."
+BUS_STATE_NAMES = {
+    BusState.OK: "OK",
+    BusState.WARNING: "Warning",
+    BusState.PASSIVE: "Passive",
+    BusState.BUS_OFF: "Bus off",
+}
+BUS_STATE_HINTS = {
+    BusState.OK: "Few errors or none.",
+    BusState.WARNING: "Many errors: an error count reached 96.",
+    BusState.PASSIVE: "Too many errors: an error count reached 128. The adapter still works, "
+    "but no longer interrupts damaged frames.",
+    BusState.BUS_OFF: "The adapter left the bus after too many errors while sending. It keeps "
+    "trying to rejoin.",
+}
 STATE_KINDS = {
     SessionState.CONNECTED: "success",
     SessionState.FAILED: "error",
@@ -82,7 +102,8 @@ class MainWindow(QMainWindow):
         self.resize(1280, 820)
         self._traffic = Traffic()
         self._session: Session | None = None
-        self._shown_state: SessionState | None = None
+        self._shown_state: tuple[SessionState, str] | None = None
+        self._shown_health: BusHealth | None = None
         self._filter = IdFilter()
         self._seen_total = 0
         # What the tables show before filtering, so that the filter also works while paused.
@@ -208,8 +229,9 @@ class MainWindow(QMainWindow):
         for caption, hint in (
             ("Frames/s", ""),
             ("Bus load", LOAD_HINT),
+            ("Bus state", NO_BUS_STATE),
             ("IDs seen", ""),
-            ("Errors", "Error frames. A count that keeps rising often means a wrong bitrate."),
+            ("Errors", ERRORS_HINT),
         ):
             card = QFrame()
             card.setToolTip(hint)
@@ -224,7 +246,14 @@ class MainWindow(QMainWindow):
             layout.addWidget(figure)
             row.addWidget(card, 1)
             figures.append(figure)
-        self._rate_figure, self._load_figure, self._ids_figure, self._errors_figure = figures
+        (
+            self._rate_figure,
+            self._load_figure,
+            self._bus_figure,
+            self._ids_figure,
+            self._errors_figure,
+        ) = figures
+        self._bus_figure.setText("—")
         return row
 
     def _build_connection_row(self) -> QHBoxLayout:
@@ -451,9 +480,8 @@ class MainWindow(QMainWindow):
             text = "Autodetect cancelled."
         elif detection.error:
             text, kind = detection.error, "error"
-        elif found is None:
-            text = "No frames heard at any bitrate. Check that the bus has traffic, then try again."
-            kind = "error"
+        elif isinstance(found, NothingHeard):
+            text, kind = NOTHING_HEARD[found], "error"
         else:
             self._bitrate.setCurrentIndex(self._bitrate.findData(found.bitrate))
             text, kind = f"Found {format_bitrate(found.bitrate)}", "success"
@@ -547,17 +575,41 @@ class MainWindow(QMainWindow):
         self._ids.set_rows([s for s in self._summaries if self._filter.accepts(s.latest.can_id)])
 
     def _show_state(self) -> None:
-        if self._session is None or self._session.state is self._shown_state:
+        if self._session is None:
             return
-        state = self._shown_state = self._session.state
+        self._show_health()
+        state = self._session.state
+        problem = ""
+        if state is SessionState.CONNECTED and self._session.health:
+            problem = self._session.health.problem
+        if (state, problem) == self._shown_state:
+            return
+        self._shown_state = (state, problem)
         text = state.value
         if state is SessionState.FAILED:
             text = self._session.error
         elif state in (SessionState.CONNECTING, SessionState.CONNECTED):
             text = f"{state.value}: {self._port.currentText()}"
-        self._state_label.setText(text)
-        set_kind(self._state_dot, STATE_KINDS.get(state, "muted"))
+        self._state_label.setText(f"{text}. {problem}" if problem else text)
+        set_kind(self._state_dot, "error" if problem else STATE_KINDS.get(state, "muted"))
         self._update_controls()
+
+    def _show_health(self) -> None:
+        health = self._session.health if self._is_connected() else None
+        if health is self._shown_health:
+            return
+        self._shown_health = health
+        text, hint, kind = "—", NO_BUS_STATE, "figure"
+        if health:
+            text = BUS_STATE_NAMES[health.state]
+            hint = (
+                f"{BUS_STATE_HINTS[health.state]}\n"
+                f"Transmit error count: {health.tx_errors}. Receive: {health.rx_errors}."
+            )
+            kind = "figure" if health.state is BusState.OK else "figure-error"
+        self._bus_figure.setText(text)
+        self._bus_figure.parentWidget().setToolTip(hint)
+        set_kind(self._bus_figure, kind)
 
     def _show_rate(self) -> None:
         start_s, start_total = self._rate_start
@@ -573,6 +625,9 @@ class MainWindow(QMainWindow):
         self._load_label.setText(f"Bus load: {load}" if self._is_active() else NO_BUS_LOAD)
         self._busy_s = 0.0
         errors = self._session.malformed_count if self._session else 0
+        health = self._session.health if self._session else None
+        if health:
+            errors += health.lost_count
         self._errors_figure.setText(f"{errors:,}")
         set_kind(self._errors_figure, "figure-error" if errors else "figure")
 

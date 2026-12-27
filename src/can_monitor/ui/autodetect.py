@@ -5,7 +5,7 @@ from PySide6.QtCore import Signal
 from PySide6.QtWidgets import QPushButton
 
 from can_monitor.buses.bus import BusError
-from can_monitor.buses.slcan import DetectedBitrates, detect_bitrates
+from can_monitor.buses.slcan import DetectedBitrates, NothingHeard, detect_bitrates
 
 logger = logging.getLogger(__name__)
 HINT = (
@@ -13,19 +13,27 @@ HINT = (
     "ideally from two devices or more."
 )
 
+NOTHING_HEARD = {
+    NothingHeard.QUIET: "The bus is quiet: no frames and no errors. Check that its devices are on "
+    "and the wiring, then try again.",
+    NothingHeard.ONLY_ERRORS: "Something is on the bus, but no bitrate gives readable frames. "
+    "Check the wiring and the termination. The bus may also use a bitrate that isn't in the list.",
+    NothingHeard.UNKNOWN: "No frames heard at any bitrate. Check that the bus has traffic, then "
+    "try again.",
+}
+
 
 class Autodetect(QPushButton):
     """Runs the detection on its own thread. While it does, the button stops it and the adapter's
     port is taken."""
 
     state_changed = Signal()
-    """Started or ended."""
 
     def __init__(self) -> None:
         super().__init__("Autodetect")
         self.setToolTip(HINT)
         self.port_name: str | None = None
-        self.found: DetectedBitrates | None = None
+        self.found: DetectedBitrates | NothingHeard | None = None
         self.error = ""
         self.was_stopped = False
         self.trying_bitrate: int | None = None

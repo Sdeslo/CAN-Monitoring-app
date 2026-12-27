@@ -135,7 +135,10 @@ def test_a_wrong_value_changes_nothing_and_says_why(window):
 def test_the_multiplexer_changes_which_signals_are_offered(window):
     tab = window.send_tab
     add(window, "J1939Like")
-    names = lambda: [tab._signals.item(i, 0).text() for i in range(tab._signals.rowCount())]  # noqa: E731
+
+    def names() -> list[str]:
+        return [tab._signals.item(i, 0).text() for i in range(tab._signals.rowCount())]
+
     assert names() == ["Mux", "ValueA"]
     type_value(tab, "Mux", "1")
     assert names() == ["Mux", "ValueB"]

@@ -100,6 +100,8 @@ def list_vendor_adapters() -> list[VendorAdapter]:
 class VendorBus:
     """A python-can bus. To send, it must give back the frames that reached the bus."""
 
+    health = None
+
     def __init__(
         self,
         bus: can.BusABC,

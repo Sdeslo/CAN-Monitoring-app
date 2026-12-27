@@ -5,7 +5,7 @@ from test_slcan import FakePort
 from test_window import wait_until, window  # noqa: F401
 
 from can_monitor.buses import slcan
-from can_monitor.buses.slcan import DetectedBitrates, detect_bitrates
+from can_monitor.buses.slcan import DetectedBitrates, NothingHeard, detect_bitrates
 from can_monitor.ui import autodetect
 
 CLASSIC = b"t1231AA\r"
@@ -15,8 +15,8 @@ FD_FAST = b"b1231AA\r"
 class BusPort(FakePort):
     """An adapter on a bus: a frame is only heard with the bitrates it was sent with."""
 
-    def __init__(self, bitrate: str, data_bitrate: str = "Y2", frames: bytes = CLASSIC):
-        super().__init__()
+    def __init__(self, bitrate: str, data_bitrate: str = "Y2", frames: bytes = CLASSIC, **kwargs):
+        super().__init__(**kwargs)
         self._bitrate = bitrate.encode()
         self._data_bitrate = data_bitrate.encode()
         self._bus_frames = frames.split(b"\r")[:-1]
@@ -62,13 +62,29 @@ def test_the_bitrates_of_the_bus_are_found(monkeypatch, port, expected):
 def test_detection_never_drives_the_bus(monkeypatch):
     port = BusPort("none")
 
-    assert detect(monkeypatch, port) is None
+    assert detect(monkeypatch, port) is NothingHeard.UNKNOWN
 
     opening = {command for command in port.commands if command[:1] in (b"O", b"M", b"t", b"b")}
     assert opening == set()
     assert {command for command in port.commands if command[:1] == b"S"} == {
         command.encode() for command in slcan.BITRATE_COMMANDS.values()
     }
+
+
+def test_a_bus_without_errors_is_quiet_after_the_quick_pass(monkeypatch):
+    monkeypatch.setattr(slcan, "DETECT_LISTEN_S", (0.002, 0.003))
+    port = BusPort("none", status=b"E0000000000\r")
+
+    assert detect(monkeypatch, port) is NothingHeard.QUIET
+    assert port.commands.count(b"L") == 2 * len(slcan.BITRATE_COMMANDS)
+
+
+def test_a_bus_with_errors_is_listened_to_longer(monkeypatch):
+    monkeypatch.setattr(slcan, "DETECT_LISTEN_S", (0.002, 0.003))
+    port = BusPort("none", status=b"E0100050000\r")
+
+    assert detect(monkeypatch, port) is NothingHeard.ONLY_ERRORS
+    assert port.commands.count(b"L") == 4 * len(slcan.BITRATE_COMMANDS)
 
 
 def test_detection_can_be_stopped(monkeypatch):
@@ -91,7 +107,9 @@ def choose_our_adapter(window, monkeypatch, result):  # noqa: F811
     [
         (DetectedBitrates(250_000, 5_000_000), 250_000, 5_000_000, "Found 250 kbit/s"),
         (DetectedBitrates(125_000, None), 125_000, 2_000_000, "FD data stays at 2 Mbit/s"),
-        (None, 500_000, 2_000_000, "No frames heard"),
+        (NothingHeard.UNKNOWN, 500_000, 2_000_000, "No frames heard"),
+        (NothingHeard.QUIET, 500_000, 2_000_000, "The bus is quiet"),
+        (NothingHeard.ONLY_ERRORS, 500_000, 2_000_000, "Something is on the bus"),
     ],
 )
 def test_the_button_fills_in_what_was_found(

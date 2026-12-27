@@ -15,6 +15,7 @@ FULL_LOAD_ID_COUNT = 40
 
 class SimulatedBus:
     malformed_count = 0
+    health = None
     can_send = True
     send_problem = ""
     unconfirmed_count = 0

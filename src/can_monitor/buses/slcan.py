@@ -9,12 +9,22 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
+from contextlib import suppress
+from enum import Enum, auto
 from typing import NamedTuple, Protocol
 
 import serial
 from serial.tools import list_ports
 
-from can_monitor.buses.bus import BusError, BusSettings, Mode, SendError
+from can_monitor.buses.bus import (
+    BusError,
+    BusHealth,
+    BusSettings,
+    BusState,
+    LineError,
+    Mode,
+    SendError,
+)
 from can_monitor.core.frame import Frame
 
 # S7 (750 kbit/s) is missing because the adapter's clock can't produce it.
@@ -40,6 +50,10 @@ RECEIVE_BUFFER_BYTES = 1 << 20
 MAX_LINE_BYTES = 143
 # The adapter reports each frame it gives up on: without a new report, sending works again.
 SEND_PROBLEM_S = 2.0
+STATUS_PERIOD_S = 0.5
+# A bus-off can last only milliseconds: what was wrong stays shown for this long.
+STATUS_HOLD_S = 2.0
+STATUS_BYTES = 11
 # Long enough for a refusal to arrive.
 RESTART_TIMEOUT_S = 0.5
 NO_TERMINATION = "The adapter refused. Its firmware may be too old to switch the termination."
@@ -132,6 +146,17 @@ def split_timestamp(line: bytes) -> tuple[bytes, int | None]:
         if timestamp_ms < TIMESTAMP_PERIOD_MS:
             return line[:-TIMESTAMP_DIGITS], timestamp_ms
     return line, None
+
+
+def parse_status(line: bytes) -> BusHealth | None:
+    """Reads the answer to E, given without its '\\r'. None if it is damaged."""
+    if len(line) != STATUS_BYTES or line[:1] != b"E" or not HEX_DIGITS.issuperset(line[1:]):
+        return None
+    try:
+        state, error = BusState(int(line[1:2], 16)), LineError(int(line[2:3], 16))
+    except ValueError:
+        return None
+    return BusHealth(state, error, int(line[3:5], 16), int(line[5:7], 16), int(line[7:], 16))
 
 
 class AdapterClock:
@@ -273,6 +298,10 @@ class SlcanBus:
         self._adapter_clock: AdapterClock | None = None
         self.can_send = settings.mode is not Mode.LISTEN_ONLY
         self._damaged_count = 0
+        self.health: BusHealth | None = None
+        self._recent: deque[tuple[float, BusHealth]] = deque()
+        self._closing = threading.Event()
+        self._status_thread: threading.Thread | None = None
         try:
             self._start(settings)
         except BaseException:
@@ -292,7 +321,7 @@ class SlcanBus:
             if line == b"\a":
                 self._refused_s = time.monotonic()
             elif not line.startswith(b"V"):
-                self._take_frame(line, frames)
+                self._take_line(line, frames)
         frames += [self._sent.popleft() for _ in range(len(self._sent))]
         return frames
 
@@ -329,6 +358,9 @@ class SlcanBus:
             raise BusError(NO_TERMINATION)
 
     def close(self) -> None:
+        self._closing.set()
+        if self._status_thread:
+            self._status_thread.join()
         self._link.close()
 
     def _start(self, settings: BusSettings) -> None:
@@ -342,8 +374,43 @@ class SlcanBus:
             f"{DATA_BITRATE_COMMANDS[settings.data_bitrate]}\r"
             f"{OPEN_COMMANDS[settings.mode]}\rV"
         )
-        if self._link.wait_for_version(lambda line: self._take_frame(line, self._pending)):
+        if self._link.wait_for_version(lambda line: self._take_line(line, self._pending)):
             raise BusError("The adapter refused these settings.")
+        # Asked on its own: older firmware refuses with the same answer as for a wrong setting.
+        self._link.write("E\rV")
+        if not self._link.wait_for_version(lambda line: self._take_line(line, self._pending)):
+            self._status_thread = threading.Thread(
+                target=self._ask_status, name="can-status", daemon=True
+            )
+            self._status_thread.start()
+
+    def _ask_status(self) -> None:
+        """On its own thread: a write can wait for the bus, and reading must go on meanwhile."""
+        while not self._closing.wait(STATUS_PERIOD_S):
+            # When the connection is lost, read() says so.
+            with suppress(BusError):
+                self._link.write("E")
+
+    def _take_line(self, line: bytes, frames: list[Frame]) -> None:
+        if line.startswith(b"E"):
+            self._take_status(line)
+        else:
+            self._take_frame(line, frames)
+
+    def _take_status(self, line: bytes) -> None:
+        latest = parse_status(line)
+        if latest is None:
+            self._damaged_count += 1
+            return
+        now_s = time.monotonic()
+        self._recent.append((now_s, latest))
+        while now_s - self._recent[0][0] > STATUS_HOLD_S:
+            self._recent.popleft()
+        recent = [health for _, health in self._recent]
+        self.health = latest._replace(
+            state=max(health.state for health in recent),
+            error=next((h.error for h in reversed(recent) if h.error), LineError.NONE),
+        )
 
     def _take_frame(self, line: bytes, frames: list[Frame]) -> None:
         time_s = self._link.read_time_s
@@ -404,13 +471,27 @@ class DetectedBitrates(NamedTuple):
     """None if no FD frame with a faster data part was heard: only those show it."""
 
 
+class NothingHeard(Enum):
+    QUIET = auto()
+    """No errors either, so there was no traffic."""
+    ONLY_ERRORS = auto()
+    UNKNOWN = auto()
+    """The firmware is too old to tell."""
+
+
+class _Heard(NamedTuple):
+    frames: list[Frame]
+    has_errors: bool | None
+    """None if the adapter didn't tell."""
+
+
 def detect_bitrates(
     port_name: str, stop: threading.Event, report: Callable[[int], None] = lambda bitrate: None
-) -> DetectedBitrates | None:
+) -> DetectedBitrates | NothingHeard | None:
     """Listens at one bitrate after another, without ever driving the bus, until a frame is heard.
-    None if none is, or if `stop` is set. `report` gets each bitrate as it is tried. Raises
-    BusError."""
+    None if `stop` is set. `report` gets each bitrate as it is tried. Raises BusError."""
     link = _Link(_open_port(port_name))
+    has_errors: list[bool | None] = []
     try:
         for listen_s in DETECT_LISTEN_S:
             # A bus where every frame switches to 5 Mbit/s is only heard with that data bitrate.
@@ -420,10 +501,14 @@ def detect_bitrates(
                         return None
                     report(bitrate)
                     heard = _listen(link, bitrate, data_bitrate, listen_s, stop)
-                    if heard:
-                        fast = _detect_data_bitrate(link, bitrate, data_bitrate, heard, stop)
+                    if heard.frames:
+                        fast = _detect_data_bitrate(link, bitrate, data_bitrate, heard.frames, stop)
                         return None if stop.is_set() else DetectedBitrates(bitrate, fast)
-        return None
+                    has_errors.append(heard.has_errors)
+            # Traffic at any other bitrate gives errors: without one, listening longer is no use.
+            if all(errors is False for errors in has_errors):
+                return NothingHeard.QUIET
+        return NothingHeard.ONLY_ERRORS if any(has_errors) else NothingHeard.UNKNOWN
     finally:
         link.close()
 
@@ -434,7 +519,7 @@ def _detect_data_bitrate(
     if any(frame.has_bit_rate_switch for frame in heard):
         return first
     for data_bitrate in sorted(DATA_BITRATE_COMMANDS, key=lambda rate: rate != first):
-        if _listen(link, bitrate, data_bitrate, DETECT_LISTEN_S[-1], stop, only_fast=True):
+        if _listen(link, bitrate, data_bitrate, DETECT_LISTEN_S[-1], stop, True).frames:
             return data_bitrate
     return None
 
@@ -446,12 +531,15 @@ def _listen(
     listen_s: float,
     stop: threading.Event,
     only_fast: bool = False,
-) -> list[Frame]:
+) -> _Heard:
     """Opens in listen-only mode and returns as soon as there is a frame, or with `only_fast` a
-    frame that switches bitrate. Empty if none came."""
+    frame that switches bitrate."""
     heard: list[Frame] = []
+    health: BusHealth | None = None
 
     def take(line: bytes) -> None:
+        nonlocal health
+        health = parse_status(line) or health
         frame = parse_frame(line, 0.0)
         if frame and (frame.has_bit_rate_switch or not only_fast):
             heard.append(frame)
@@ -467,7 +555,10 @@ def _listen(
     while not heard and not stop.is_set() and time.monotonic() < deadline_s:
         for line in link.read_lines():
             take(line)
-    return heard
+    if not heard:
+        link.write("E\rV")
+        link.wait_for_version(take)
+    return _Heard(heard, None if health is None else health.error is not LineError.NONE)
 
 
 def open_slcan_bus(port_name: str, settings: BusSettings) -> SlcanBus:

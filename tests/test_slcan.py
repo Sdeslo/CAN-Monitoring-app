@@ -7,8 +7,16 @@ from itertools import pairwise
 import pytest
 
 from can_monitor.buses import slcan
-from can_monitor.buses.bus import BusError, BusSettings, Mode, SendError
-from can_monitor.buses.slcan import AdapterClock, SlcanBus, format_frame, parse_frame
+from can_monitor.buses.bus import (
+    BusError,
+    BusHealth,
+    BusSettings,
+    BusState,
+    LineError,
+    Mode,
+    SendError,
+)
+from can_monitor.buses.slcan import AdapterClock, SlcanBus, format_frame, parse_frame, parse_status
 from can_monitor.core.frame import Frame
 
 SETTINGS = BusSettings(bitrate=500_000, data_bitrate=2_000_000, mode=Mode.NORMAL)
@@ -16,7 +24,7 @@ SETTINGS = BusSettings(bitrate=500_000, data_bitrate=2_000_000, mode=Mode.NORMAL
 
 class FakePort:
     """Answers commands like the firmware, and sends `frames` once the channel is open. Its
-    firmware is too old for timestamps, unless told otherwise."""
+    firmware is too old for timestamps and bus errors, unless told otherwise."""
 
     def __init__(
         self,
@@ -24,7 +32,10 @@ class FakePort:
         refuse: bytes | None = None,
         is_silent: bool = False,
         has_timestamps: bool = False,
+        status: bytes = b"",
     ):
+        self.status = status
+        self._lock = threading.Lock()
         self.commands: list[bytes] = []
         self.is_closed = False
         self.incoming = b""
@@ -38,10 +49,15 @@ class FakePort:
         return len(self.incoming)
 
     def read(self, size: int = 1) -> bytes:
-        data, self.incoming = self.incoming[:size], self.incoming[size:]
+        with self._lock:
+            data, self.incoming = self.incoming[:size], self.incoming[size:]
         return data
 
     def write(self, data: bytes) -> None:
+        with self._lock:
+            self._answer(data)
+
+    def _answer(self, data: bytes) -> None:
         for command in data.split(b"\r")[:-1]:
             self.commands.append(command)
             if self._is_silent:
@@ -50,6 +66,8 @@ class FakePort:
                 self.incoming += b"\a"
             elif command in (b"O", b"L"):
                 self.incoming += self._frames
+            elif command == b"E":
+                self.incoming += self.status or b"\a"
             elif command == b"V":
                 self.incoming += b"V0100\r"
 
@@ -196,7 +214,7 @@ def test_frames_that_arrive_while_connecting_are_kept():
 def test_the_channel_opens_in_the_chosen_mode(mode, commands):
     port = FakePort()
     SlcanBus(port, BusSettings(500_000, 5_000_000, mode))
-    assert port.commands[-(len(commands) + 3) :] == [b"S6", b"Y5", *commands, b"V"]
+    assert port.commands[-(len(commands) + 5) :] == [b"S6", b"Y5", *commands, b"V", b"E", b"V"]
 
 
 def test_a_refused_setting_fails_and_releases_the_port():
@@ -212,6 +230,60 @@ def test_a_port_that_is_not_the_adapter_fails():
     with pytest.raises(BusError, match="No answer"):
         SlcanBus(port, SETTINGS)
     assert port.is_closed
+
+
+def test_the_bus_status_is_read():
+    assert parse_status(b"E23800A0012") == BusHealth(
+        BusState.PASSIVE, LineError.NO_ACK, tx_errors=128, rx_errors=10, lost_count=18
+    )
+
+
+@pytest.mark.parametrize(
+    "line", [b"E", b"E0000000", b"E00000000000", b"E4000000000", b"E0700000000", b"E00 0000000"]
+)
+def test_a_damaged_bus_status_is_refused(line):
+    assert parse_status(line) is None
+
+
+@pytest.fixture
+def fast_status(monkeypatch):
+    monkeypatch.setattr(slcan, "STATUS_PERIOD_S", 0.005)
+    monkeypatch.setattr(slcan, "STATUS_HOLD_S", 0.2)
+
+
+def read_until(bus: SlcanBus, condition) -> list[Frame]:
+    frames = []
+    deadline_s = time.monotonic() + 5
+    while not condition():
+        assert time.monotonic() < deadline_s
+        frames += bus.read()
+        time.sleep(0.001)
+    return frames
+
+
+def test_a_short_bus_off_stays_shown_a_moment_then_clears(fast_status):
+    port = FakePort(has_timestamps=True, status=b"E0000000000\r")
+    bus = SlcanBus(port, SETTINGS)
+    assert bus.health.state is BusState.OK and bus.health.problem == ""
+    port.status = b"E33F8000000\r"
+    read_until(bus, lambda: bus.health.state is BusState.BUS_OFF)
+    port.status = b"E0000000002\r"
+    read_until(bus, lambda: bus.health.lost_count == 2)
+    assert bus.health.state is BusState.BUS_OFF and "Bus off" in bus.health.problem
+    assert bus.health.tx_errors == 0
+    read_until(bus, lambda: bus.health.state is BusState.OK)
+    assert bus.health.problem == "" and bus.malformed_count == 0
+    bus.close()
+    assert port.commands[-1] == b"C" and port.is_closed
+
+
+def test_firmware_without_bus_status_is_asked_only_once(fast_status):
+    port = FakePort()
+    bus = SlcanBus(port, SETTINGS)
+    time.sleep(0.05)
+    bus.read()
+    assert port.commands.count(b"E") == 1
+    assert bus.health is None and bus.send_problem == ""
 
 
 def test_a_sent_frame_reaches_the_adapter_and_comes_back_marked():

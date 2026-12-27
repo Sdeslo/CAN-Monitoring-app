@@ -3,7 +3,7 @@ import threading
 from collections.abc import Callable
 from enum import Enum
 
-from can_monitor.buses.bus import Bus, BusError, BusSettings
+from can_monitor.buses.bus import Bus, BusError, BusHealth, BusSettings
 from can_monitor.core.sender import Sender
 from can_monitor.core.traffic import Traffic
 
@@ -43,6 +43,10 @@ class Session:
     @property
     def malformed_count(self) -> int:
         return self._bus.malformed_count if self._bus else 0
+
+    @property
+    def health(self) -> BusHealth | None:
+        return self._bus.health if self._bus else None
 
     @property
     def send_problem(self) -> str:
