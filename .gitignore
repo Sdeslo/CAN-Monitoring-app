@@ -5,6 +5,9 @@ __pycache__/
 dist/
 build/
 
+# Notes for Claude, kept on this computer only.
+CLAUDE.md
+
 # This repository is public: databases and recordings may come from confidential systems.
 # Only made-up files belong in tests/data/: list each one here by name.
 *.dbc
