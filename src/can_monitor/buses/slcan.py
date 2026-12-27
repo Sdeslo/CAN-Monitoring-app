@@ -9,7 +9,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
-from typing import Protocol
+from typing import NamedTuple, Protocol
 
 import serial
 from serial.tools import list_ports
@@ -56,6 +56,20 @@ MAX_CLOCK_CORRECTION = 200e-6
 # A shorter difference can be a PC too busy to read.
 MAX_CLOCK_ERROR_S = 5.0
 HEX_DIGITS = frozenset(b"0123456789ABCDEFabcdef")
+# The order in which autodetection tries them: the most used first.
+DETECT_BITRATES = (
+    500_000,
+    250_000,
+    1_000_000,
+    125_000,
+    100_000,
+    50_000,
+    83_333,
+    20_000,
+    10_000,
+)
+# How long it listens at each: a quick pass, then one long enough for messages sent once a second.
+DETECT_LISTEN_S = (0.3, 1.1)
 
 
 class Port(Protocol):
@@ -382,6 +396,78 @@ def restart_in_update_mode(port_name: str) -> None:
                 raise BusError(NO_UPDATE_MODE)
     finally:
         link.close()
+
+
+class DetectedBitrates(NamedTuple):
+    bitrate: int
+    data_bitrate: int | None
+    """None if no FD frame with a faster data part was heard: only those show it."""
+
+
+def detect_bitrates(
+    port_name: str, stop: threading.Event, report: Callable[[int], None] = lambda bitrate: None
+) -> DetectedBitrates | None:
+    """Listens at one bitrate after another, without ever driving the bus, until a frame is heard.
+    None if none is, or if `stop` is set. `report` gets each bitrate as it is tried. Raises
+    BusError."""
+    link = _Link(_open_port(port_name))
+    try:
+        for listen_s in DETECT_LISTEN_S:
+            # A bus where every frame switches to 5 Mbit/s is only heard with that data bitrate.
+            for data_bitrate in DATA_BITRATE_COMMANDS:
+                for bitrate in DETECT_BITRATES:
+                    if stop.is_set():
+                        return None
+                    report(bitrate)
+                    heard = _listen(link, bitrate, data_bitrate, listen_s, stop)
+                    if heard:
+                        fast = _detect_data_bitrate(link, bitrate, data_bitrate, heard, stop)
+                        return None if stop.is_set() else DetectedBitrates(bitrate, fast)
+        return None
+    finally:
+        link.close()
+
+
+def _detect_data_bitrate(
+    link: _Link, bitrate: int, first: int, heard: list[Frame], stop: threading.Event
+) -> int | None:
+    if any(frame.has_bit_rate_switch for frame in heard):
+        return first
+    for data_bitrate in sorted(DATA_BITRATE_COMMANDS, key=lambda rate: rate != first):
+        if _listen(link, bitrate, data_bitrate, DETECT_LISTEN_S[-1], stop, only_fast=True):
+            return data_bitrate
+    return None
+
+
+def _listen(
+    link: _Link,
+    bitrate: int,
+    data_bitrate: int,
+    listen_s: float,
+    stop: threading.Event,
+    only_fast: bool = False,
+) -> list[Frame]:
+    """Opens in listen-only mode and returns as soon as there is a frame, or with `only_fast` a
+    frame that switches bitrate. Empty if none came."""
+    heard: list[Frame] = []
+
+    def take(line: bytes) -> None:
+        frame = parse_frame(line, 0.0)
+        if frame and (frame.has_bit_rate_switch or not only_fast):
+            heard.append(frame)
+
+    link.identify()  # Closes the channel and reads out what it had received.
+    link.write(
+        f"{BITRATE_COMMANDS[bitrate]}\r{DATA_BITRATE_COMMANDS[data_bitrate]}\r"
+        f"{OPEN_COMMANDS[Mode.LISTEN_ONLY]}\rV"
+    )
+    if link.wait_for_version(take):
+        raise BusError("The adapter refused to listen.")
+    deadline_s = time.monotonic() + listen_s
+    while not heard and not stop.is_set() and time.monotonic() < deadline_s:
+        for line in link.read_lines():
+            take(line)
+    return heard
 
 
 def open_slcan_bus(port_name: str, settings: BusSettings) -> SlcanBus:

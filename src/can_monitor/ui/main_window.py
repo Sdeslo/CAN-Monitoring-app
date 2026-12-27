@@ -37,6 +37,7 @@ from can_monitor.core.id_filter import IdFilter, parse_id_filter
 from can_monitor.core.session import Session, SessionState
 from can_monitor.core.traffic import TRACE_MAX_FRAMES, IdSummary, Traffic
 from can_monitor.database.live import LiveDecoder, SignalKey
+from can_monitor.ui.autodetect import Autodetect
 from can_monitor.ui.database_choice import DatabaseChoice
 from can_monitor.ui.database_editor import DatabaseEditor
 from can_monitor.ui.device_settings import DeviceSettings
@@ -252,6 +253,8 @@ class MainWindow(QMainWindow):
         self._connect = QPushButton("Connect")
         set_kind(self._connect, "primary")
         self._connect.clicked.connect(self._toggle_connection)
+        self._autodetect = Autodetect()
+        self._autodetect.state_changed.connect(self._show_detection_state)
 
         row = QHBoxLayout()
         row.setSpacing(10)
@@ -270,6 +273,8 @@ class MainWindow(QMainWindow):
             field.addWidget(label)
             field.addWidget(widget)
             row.addLayout(field)
+            if widget is self._data_bitrate:
+                row.addWidget(self._autodetect, 0, Qt.AlignBottom)
         row.addStretch()
         row.addWidget(self._connect, 0, Qt.AlignBottom)
         return row
@@ -409,11 +414,12 @@ class MainWindow(QMainWindow):
     def _update_controls(self) -> None:
         is_active = self._is_active()
         is_busy = self.device_settings.is_busy
+        is_detecting = self._autodetect.is_running
         is_simulated = self._port.currentData() in (SIMULATED, SIMULATED_FULL)
         for widget in (self._port, self._rescan):
-            widget.setEnabled(not is_active and not is_busy)
+            widget.setEnabled(not is_active and not is_busy and not is_detecting)
         for widget in (self._bitrate, self._data_bitrate, self._mode):
-            widget.setEnabled(not is_active and not is_simulated)
+            widget.setEnabled(not is_active and not is_simulated and not is_detecting)
         adapter = self._port.currentData()
         is_vendor = isinstance(adapter, VendorAdapter)
         if is_vendor and not adapter.supports_fd:
@@ -424,9 +430,41 @@ class MainWindow(QMainWindow):
             is_supported = not is_vendor or mode in adapter.modes
             self._mode.model().item(i).setEnabled(is_supported)
         self._connect.setText("Disconnect" if is_active else "Connect")
-        self._connect.setEnabled(not is_busy)
+        self._connect.setEnabled(not is_busy and not is_detecting)
         is_ours = isinstance(adapter, str) and not is_simulated
+        self._autodetect.port_name = adapter if is_ours else None
+        self._autodetect.setEnabled(is_detecting or (is_ours and not is_active and not is_busy))
+        self.device_settings.set_port_taken(is_detecting)
         self.device_settings.set_adapter(adapter if is_ours else None, self._port.currentText())
+
+    def _show_detection_state(self) -> None:
+        detection = self._autodetect
+        if not detection.is_running:
+            self._show_detected()
+        self._update_controls()
+
+    def _show_detected(self) -> None:
+        detection = self._autodetect
+        found = detection.found
+        kind = "muted"
+        if detection.was_stopped:
+            text = "Autodetect cancelled."
+        elif detection.error:
+            text, kind = detection.error, "error"
+        elif found is None:
+            text = "No frames heard at any bitrate. Check that the bus has traffic, then try again."
+            kind = "error"
+        else:
+            self._bitrate.setCurrentIndex(self._bitrate.findData(found.bitrate))
+            text, kind = f"Found {format_bitrate(found.bitrate)}", "success"
+            if found.data_bitrate is None:
+                current = format_bitrate(self._data_bitrate.currentData())
+                text += f". No fast CAN FD frames heard, so FD data stays at {current}."
+            else:
+                self._data_bitrate.setCurrentIndex(self._data_bitrate.findData(found.data_bitrate))
+                text += f", FD data {format_bitrate(found.data_bitrate)}."
+        self._state_label.setText(text)
+        set_kind(self._state_dot, kind)
 
     def _toggle_connection(self) -> None:
         if self._is_active():
@@ -456,6 +494,10 @@ class MainWindow(QMainWindow):
 
     def _refresh(self) -> None:
         self._show_state()
+        self._autodetect.refresh()
+        if self._autodetect.is_running and self._autodetect.trying_bitrate:
+            bitrate = format_bitrate(self._autodetect.trying_bitrate)
+            self._state_label.setText(f"Listening at {bitrate}…")
         self._show_rate()
         self.recorder.refresh(self._is_connected())
         self.send_tab.refresh(self._session, self._load_figure.text())
@@ -581,6 +623,7 @@ class MainWindow(QMainWindow):
         if not self.recorder.confirm_discard() or not self.database_editor.confirm_discard():
             event.ignore()
             return
+        self._autodetect.stop_and_wait()
         if self._session:
             self._session.stop()
         self.recorder.close_recording()

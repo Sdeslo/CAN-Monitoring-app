@@ -79,6 +79,7 @@ class DeviceSettings(QWidget):
     def __init__(self) -> None:
         super().__init__()
         self.is_flashing = False
+        self._is_port_taken = False
         self._job: _Job | None = None
         self._port_name: str | None = None
         self._session: Session | None = None
@@ -143,6 +144,11 @@ class DeviceSettings(QWidget):
         self._adapter.setText(label)
         self._update_controls()
 
+    def set_port_taken(self, is_taken: bool) -> None:
+        """While the Monitor autodetects, the adapter's port is its own."""
+        self._is_port_taken = is_taken
+        self._update_controls()
+
     def refresh(self, session: Session | None) -> None:
         self._session = session
         state = session.state if session else None
@@ -170,13 +176,22 @@ class DeviceSettings(QWidget):
     def _update_controls(self) -> None:
         is_ours = self._port_name is not None
         is_connected = self._state in (SessionState.CONNECTING, SessionState.CONNECTED)
-        is_free = not self.is_busy and self._state is not SessionState.CONNECTING
+        is_free = (
+            not self.is_busy
+            and not self._is_port_taken
+            and self._state is not SessionState.CONNECTING
+        )
         self._adapter_hint.setVisible(not is_ours)
         for button in (self._on, self._off):
             button.setEnabled(is_ours and is_free)
         self._choose.setEnabled(not self.is_busy)
         # Without our adapter too: a board in update mode has no port to choose.
-        self._flash.setEnabled(self._firmware is not None and not self.is_busy and not is_connected)
+        self._flash.setEnabled(
+            self._firmware is not None
+            and not self.is_busy
+            and not self._is_port_taken
+            and not is_connected
+        )
         self._flash.setToolTip("Disconnect in the Monitor tab first." if is_connected else "")
         self._progress.setVisible(self.is_flashing)
 
