@@ -125,8 +125,6 @@ class FrameTable(QAbstractTableModel):
 
 
 class SignalRow(NamedTuple):
-    """A row under an expanded message."""
-
     key: SignalKey
     value: str
 

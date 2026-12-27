@@ -45,6 +45,7 @@ GVRET adapters are not supported.
 - The monitor's lower part shows live graphs or every frame (user, 2026-12-22): the frame list stays
   because it is the only place that shows the order of frames. `ui/graphs.py` holds what the live
   graphs and the Log viewer share. Live graphs use 1-pixel lines: wider ones took a whole CPU core.
+  Both can draw every signal on one graph (user, 2026-12-27), on one axis and as plain numbers.
 - Send tab (user, 2026-12-23): nothing goes out without a click, disconnecting ends every repeat, and
   listen-only never sends: `can_send` is checked in the bus, not only on screen. A frame to send is
   its ID and bytes; signals are only a view of them, so raw and DBC messages work the same.
@@ -63,7 +64,11 @@ GVRET adapters are not supported.
   decoded. The cost: a crash of the app loses a recording that was not saved. `logs/export.py`
   writes MF4 and CSV itself, in chunks so that long recordings fit in memory; ASC and BLF go through
   python-can. Raw MF4 uses the ASAM bus logging names; `tests/test_recording.py` reads the files
-  back with python-can. Times are the PC's, since the adapter gives none.
+  back with python-can.
+- Timestamps (user, 2026-12-25): the app turns on the adapter's `Z1` timestamps (1 ms) at every
+  connection, and firmware that refuses them gets the PC's times. `AdapterClock` in `buses/slcan.py`
+  corrects the offset to the PC's clock by at most 0.02 %, so that the time between frames stays
+  right. Sent frames keep the PC's time: the adapter doesn't confirm them. Not yet tried on a board.
 - Device settings (user, 2026-12-25), for our own adapter only. The termination can't be read back, so
   the tab says when it was last switched, not what it is. The adapter answers every error with the
   same `\a`, so `buses/slcan.py` puts the command between two `V` to know which one was refused.

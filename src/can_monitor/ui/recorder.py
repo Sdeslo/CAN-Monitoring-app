@@ -1,5 +1,3 @@
-"""The Monitor's Record button: records every frame, then saves them in the format chosen."""
-
 import logging
 import threading
 import time

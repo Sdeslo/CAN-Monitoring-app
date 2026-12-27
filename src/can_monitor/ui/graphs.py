@@ -7,6 +7,8 @@ import pyqtgraph as pg
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QFontMetrics
 
+ONE_GRAPH = "One graph"
+GRAPH_EACH = "One graph per signal"
 GRAPH_HEIGHT_PX = 140
 # Around the plot itself: the title, the time axis and the margins.
 GRAPH_FRAME_HEIGHT_PX = 60

@@ -63,8 +63,6 @@ def warning_icon() -> QIcon:
 
 
 class FieldTable(QAbstractTableModel):
-    """Rows are messages or signals, columns their fields. Edits go through the document."""
-
     failed = QtSignal(str)
     edited = QtSignal()
 
@@ -201,7 +199,6 @@ class SignalTable(FieldTable):
     def name_decoration(self, row: int, item: Item, role: int) -> Any:
         decoration = super().name_decoration(row, item, role)
         if decoration is None and role == Qt.DecorationRole:
-            # The same colour as in the bit layout.
             swatch = QPixmap(12, 12)
             swatch.fill(signal_color(row))
             return QIcon(swatch)
@@ -209,8 +206,6 @@ class SignalTable(FieldTable):
 
 
 class ChoiceDelegate(QStyledItemDelegate):
-    """A drop-down for fields with a fixed set of values; a text box for the others."""
-
     def __init__(self, model: FieldTable) -> None:
         super().__init__()
         self._model = model
@@ -358,8 +353,6 @@ class DatabaseEditor(QWidget):
         self._build_layout()
         self._reload()
 
-    # Building
-
     def _build_actions(self) -> None:
         self._toolbar = QToolBar()
         self._toolbar.setIconSize(TOOLBAR_ICON_SIZE)
@@ -441,8 +434,6 @@ class DatabaseEditor(QWidget):
         layout.addWidget(self._error)
         layout.addWidget(splitter(Qt.Horizontal, [450, 900], left, right), 1)
 
-    # Files
-
     def confirm_discard(self) -> bool:
         """True when nothing is unsaved, or the user saved or dropped the changes."""
         self._commit_texts()
@@ -512,8 +503,6 @@ class DatabaseEditor(QWidget):
         self._reload()
         if document.database.messages:
             self._select(document.database.messages[0], None)
-
-    # Edits
 
     def _edit(self, item: Item, field: Field, text: str) -> None:
         try:
@@ -589,8 +578,6 @@ class DatabaseEditor(QWidget):
     def _show_error(self, text: str) -> None:
         self._error.setText(text)
         self._error.setVisible(bool(text))
-
-    # Showing
 
     def _reload(self) -> None:
         """Shows the document again after any change, keeping the selection."""

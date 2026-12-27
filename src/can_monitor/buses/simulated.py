@@ -14,8 +14,6 @@ FULL_LOAD_ID_COUNT = 40
 
 
 class SimulatedBus:
-    """A few periodic messages of every kind, or a full 1 Mbit/s bus."""
-
     malformed_count = 0
     can_send = True
     send_problem = ""

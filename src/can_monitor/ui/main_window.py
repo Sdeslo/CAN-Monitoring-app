@@ -40,7 +40,7 @@ from can_monitor.database.live import LiveDecoder, SignalKey
 from can_monitor.ui.database_choice import DatabaseChoice
 from can_monitor.ui.database_editor import DatabaseEditor
 from can_monitor.ui.device_settings import DeviceSettings
-from can_monitor.ui.live_graphs import DEFAULT_SPAN, SPANS_S, LiveGraphs
+from can_monitor.ui.live_graphs import DEFAULT_SPAN, LAYOUTS, SPANS_S, LiveGraphs
 from can_monitor.ui.log_viewer import LogViewer
 from can_monitor.ui.recorder import Recorder
 from can_monitor.ui.send_tab import SendTab
@@ -275,13 +275,18 @@ class MainWindow(QMainWindow):
         return row
 
     def _build_lower_part(self) -> QWidget:
-        """The graphs or every frame, one at a time."""
         self._lower_pages = QStackedWidget()
         self._lower_buttons = QButtonGroup(self)
         self._span = QComboBox()
         self._span.addItems(SPANS_S)
         self._span.setCurrentText(DEFAULT_SPAN)
         self._span.currentTextChanged.connect(self._graphs.set_span)
+        self._graph_layout = QComboBox()
+        self._graph_layout.addItems(LAYOUTS)
+        self._graph_layout.setToolTip(
+            "One graph is for signals of a similar size: a small one looks flat beside a large one."
+        )
+        self._graph_layout.currentTextChanged.connect(self._graphs.set_layout)
         self._rescale = QToolButton(text="Rescale")
         self._rescale.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
         set_icon(self._rescale, "rescale")
@@ -295,7 +300,13 @@ class MainWindow(QMainWindow):
         self._remove_graphs.clicked.connect(self._remove_all_graphs)
         span_label = QLabel("Show the last")
         set_kind(span_label, "muted")
-        graph_controls = (span_label, self._span, self._rescale, self._remove_graphs)
+        graph_controls = (
+            self._graph_layout,
+            span_label,
+            self._span,
+            self._rescale,
+            self._remove_graphs,
+        )
 
         bar = QHBoxLayout()
         for i, (text, hint, page) in enumerate(

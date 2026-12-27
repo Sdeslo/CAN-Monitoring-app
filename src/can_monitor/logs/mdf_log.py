@@ -22,8 +22,6 @@ BUS_EVENT_PREFIXES = ("CAN_DataFrame", "CAN_RemoteFrame", "CAN_ErrorFrame", "CAN
 
 @dataclass
 class Trace:
-    """One signal over time."""
-
     name: str
     source: str
     """The message it was decoded from, or the log's channel group."""
@@ -40,8 +38,6 @@ class Trace:
 
 @dataclass
 class Frames:
-    """The raw CAN frames of a log, one row per frame."""
-
     timestamps: np.ndarray
     ids: np.ndarray
     is_extended: np.ndarray
@@ -180,7 +176,6 @@ def _group_name(group) -> str:
 
 
 def _value_names(conversion, raw: np.ndarray) -> dict[int, str]:
-    """The names a log's value table gives the values it holds."""
     if conversion is None or raw.dtype.kind not in "iu" or raw.ndim != 1:
         return {}
     present = np.unique(raw)

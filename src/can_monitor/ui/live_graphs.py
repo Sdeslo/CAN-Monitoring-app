@@ -1,5 +1,4 @@
-"""The Monitor's graphs: the last seconds of the signals picked in the table above."""
-
+import html
 import math
 from collections.abc import Iterable
 
@@ -7,14 +6,17 @@ import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import QEvent, QTimer
 from PySide6.QtGui import QColor, QPalette
-from PySide6.QtWidgets import QScrollArea, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QLabel, QScrollArea, QSizePolicy, QVBoxLayout, QWidget
 
 from can_monitor.core.frame import Frame
 from can_monitor.core.history import HISTORY_S, History
 from can_monitor.database.live import LiveDecoder, SignalKey, frame_key
 from can_monitor.ui.bit_layout import signal_color
 from can_monitor.ui.graphs import (
+    GRAPH_EACH,
+    GRAPH_HEIGHT_PX,
     LEFT_AXIS_WIDTH_PX,
+    ONE_GRAPH,
     add_plot,
     find_states,
     fit_values,
@@ -27,6 +29,7 @@ from can_monitor.ui.graphs import (
 
 SPANS_S = {"10 s": 10, "30 s": 30, "1 min": 60, "5 min": HISTORY_S}
 DEFAULT_SPAN = "30 s"
+LAYOUTS = (GRAPH_EACH, ONE_GRAPH)
 
 
 class _Graph:
@@ -75,6 +78,7 @@ class LiveGraphs(QWidget):
         self._graphs: list[_Graph] = []
         self._by_frame: dict[tuple[int, bool], list[_Graph]] = {}
         self._span_s = SPANS_S[DEFAULT_SPAN]
+        self._layout = GRAPH_EACH
         self._is_live = False
         # The time at the right edge: the last frame of any ID, so that a signal that stops
         # leaves a gap and a bus that stops doesn't scroll away.
@@ -82,9 +86,21 @@ class LiveGraphs(QWidget):
         self._has_news = False
 
         self._canvas = pg.GraphicsLayoutWidget()
+        # Fills the room there is, down to its minimum height. Else its preferred one adds a scroll.
+        self._canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
+        # Above the shared graph rather than on it, where it would hide the curves.
+        self._legend = QLabel(wordWrap=True)
+        self._legend.setContentsMargins(10, 8, 10, 0)
+        content = QWidget(autoFillBackground=True)
+        content.setBackgroundRole(QPalette.Base)
+        content_layout = QVBoxLayout(content)
+        content_layout.setContentsMargins(0, 0, 0, 0)
+        content_layout.setSpacing(0)
+        content_layout.addWidget(self._legend)
+        content_layout.addWidget(self._canvas, 1)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
-        scroll.setWidget(self._canvas)
+        scroll.setWidget(content)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(scroll)
@@ -113,7 +129,6 @@ class LiveGraphs(QWidget):
             self._set_graphs(graphs)
 
     def toggle(self, key: SignalKey, recent: Iterable[Frame]) -> None:
-        """Adds the signal's graph, starting with the recent frames, or removes it."""
         graphs = [graph for graph in self._graphs if graph.key != key]
         if len(graphs) == len(self._graphs):
             used = {graph.color_index for graph in graphs}
@@ -149,13 +164,16 @@ class LiveGraphs(QWidget):
         self._draw()
         self._show_span()
 
+    def set_layout(self, text: str) -> None:
+        self._layout = text
+        self._rebuild()
+
     @property
     def can_rescale(self) -> bool:
         """While live, the graphs already fit and can't be zoomed."""
         return bool(self._graphs) and not self._is_live
 
     def rescale(self) -> None:
-        """Back to the last seconds and to values that fit, after a zoom or a move."""
         for graph in self._graphs:
             fit_values(graph.plot)
         self._show_span()
@@ -167,6 +185,12 @@ class LiveGraphs(QWidget):
             self._draw()
         elif is_live and self._has_news and self.isVisible():
             self._draw()
+
+    @property
+    def _is_shared(self) -> bool:
+        """Signals drawn together show plain numbers: one axis can't hold the names of several.
+        A signal alone looks the same in both layouts."""
+        return self._layout == ONE_GRAPH and len(self._graphs) > 1
 
     def _make_graph(self, key: SignalKey, color_index: int, recent: Iterable[Frame]) -> _Graph:
         graph = _Graph(key, self._decoder, color_index)
@@ -193,6 +217,7 @@ class LiveGraphs(QWidget):
         old_plot = next((graph.plot for graph in self._graphs if graph.plot), None)
         zoom = old_plot.viewRange()[0] if old_plot and not self._is_live else None
         self._canvas.clear()
+        self._show_legend()
         pg.setConfigOptions(foreground=self.palette().color(QPalette.Text))
         self._canvas.setBackground(self.palette().color(QPalette.Base))
         if not self._graphs:
@@ -206,14 +231,20 @@ class LiveGraphs(QWidget):
             return
         first = None
         for row, graph in enumerate(self._graphs):
-            graph.plot = add_plot(self._canvas, row, first)
+            if self._is_shared:
+                graph.plot = first or add_plot(self._canvas, 0, None)
+            else:
+                graph.plot = add_plot(self._canvas, row, first)
+                graph.plot.setTitle(graph.title, size="9pt")
+                if graph.unit:
+                    label_unit(graph.plot, graph.unit)
             first = first or graph.plot
-            graph.plot.setTitle(graph.title, size="9pt")
-            if graph.unit:
-                label_unit(graph.plot, graph.unit)
             # Any wider, and Qt draws a busy signal many times slower.
             pen = pg.mkPen(self.colors[graph.key], width=1)
             graph.curve = graph.plot.plot(pen=pen, connect="finite")
+        units = {graph.unit for graph in self._graphs}
+        if self._is_shared and len(units) == 1 and "" not in units:
+            label_unit(first, units.pop())
         self._graphs[-1].plot.setLabel("bottom", "Time (s)")
         self._apply_live()
         self._fit_axes()
@@ -223,6 +254,18 @@ class LiveGraphs(QWidget):
         else:
             self._show_span()
 
+    def _show_legend(self) -> None:
+        self._legend.setVisible(self._is_shared)
+        self._legend.setText(
+            " &nbsp; ".join(
+                f'<span style="white-space: nowrap"><span style="color: '
+                f'{self.colors[graph.key].name()}">■</span>&nbsp;{html.escape(graph.title)}</span>'
+                for graph in self._graphs
+            )
+            if self._is_shared
+            else ""
+        )
+
     def _apply_live(self) -> None:
         for graph in self._graphs:
             graph.plot.setMouseEnabled(x=not self._is_live, y=not self._is_live)
@@ -231,6 +274,9 @@ class LiveGraphs(QWidget):
 
     def _fit_axes(self) -> None:
         if not self._graphs:
+            return
+        if self._is_shared:
+            self._canvas.setMinimumHeight(GRAPH_HEIGHT_PX)
             return
         metrics = self.fontMetrics()
         for graph in self._graphs:
@@ -255,7 +301,7 @@ class LiveGraphs(QWidget):
         since_s = self._shown_s - self._span_s if self._is_live else -math.inf
         for graph in self._graphs:
             times_s, values = graph.history.since(since_s)
-            if graph.states:
+            if graph.states and not self._is_shared:
                 values = state_positions(values, graph.states)
             graph.curve.setData(times_s - self.start_s, np.asarray(values, dtype=float))
         if self._is_live:

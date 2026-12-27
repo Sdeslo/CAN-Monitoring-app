@@ -1,5 +1,3 @@
-"""The Log viewer tab: plots signals of MF4/MDF logs, decoding raw CAN with a DBC database."""
-
 from collections.abc import Callable
 from pathlib import Path
 
@@ -37,7 +35,9 @@ from can_monitor.logs.mdf_log import (
 from can_monitor.ui.bit_layout import signal_color
 from can_monitor.ui.database_choice import DatabaseChoice
 from can_monitor.ui.graphs import (
+    GRAPH_EACH,
     LEFT_AXIS_WIDTH_PX,
+    ONE_GRAPH,
     add_plot,
     find_states,
     fit_values,
@@ -49,8 +49,6 @@ from can_monitor.ui.graphs import (
 )
 from can_monitor.ui.theme import TOOLBAR_ICON_SIZE, set_icon, set_kind
 
-ONE_GRAPH = "One graph"
-GRAPH_EACH = "One graph per signal"
 SHOWN_UNKNOWN_IDS = 5
 
 
@@ -141,8 +139,6 @@ class LogViewer(QWidget):
         if event.type() == QEvent.PaletteChange and hasattr(self, "_plots"):
             QTimer.singleShot(0, self, self._plot)
 
-    # Loading
-
     def _choose_log(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
             self, "Open log", "", "MF4/MDF logs (*.mf4 *.mdf *.dat);;All files (*)"
@@ -226,8 +222,6 @@ class LogViewer(QWidget):
             parts.append(f"{name} has no CAN frames and no signals.")
         return " ".join(parts)
 
-    # Signal list
-
     def _checked_labels(self) -> set[str]:
         return {
             self._list.item(row).text()
@@ -272,8 +266,6 @@ class LogViewer(QWidget):
                     trace.value_names = physical_value_names(same_name[0])
             self._read[label] = trace
         return self._read[label]
-
-    # Plots
 
     def _plot(self) -> None:
         self._graphs.clear()

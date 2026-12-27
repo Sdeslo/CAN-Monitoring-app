@@ -1,5 +1,3 @@
-"""The Send tab's load test: random frames that keep the bus busy."""
-
 import time
 from functools import partial
 

@@ -26,8 +26,6 @@ NODE_ROLE = Qt.UserRole
 
 
 class TableDialog(QDialog):
-    """A table with + and − buttons above it, an error line and OK / Cancel."""
-
     def __init__(self, parent: QWidget, title: str, heading: str, headers: list[str]) -> None:
         super().__init__(parent)
         self.setWindowTitle(title)
@@ -102,8 +100,6 @@ class TableDialog(QDialog):
 
 
 class ValueTableDialog(TableDialog):
-    """Names for a signal's raw values, as in Vector's value tables."""
-
     def __init__(self, parent: QWidget, signal_name: str, names: dict[int, str]) -> None:
         super().__init__(
             parent, f"Values of {signal_name}", "Signal values", ["Description", "Value"]
@@ -124,8 +120,6 @@ class ValueTableDialog(TableDialog):
 
 
 class NodesDialog(TableDialog):
-    """The database's nodes (BU_), which messages send and signals receive."""
-
     def __init__(
         self,
         parent: QWidget,

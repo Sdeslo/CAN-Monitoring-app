@@ -33,8 +33,6 @@ class SignalKey(NamedTuple):
 
 
 class SignalInput(NamedTuple):
-    """One signal of a frame to send."""
-
     name: str
     text: str
     """Its value name if it has one, or else its number."""
@@ -105,7 +103,6 @@ class LiveDecoder:
         return message.physical_value(message.by_name[name], frame.data)
 
     def physical_values(self, frame: Frame) -> dict[str, float]:
-        """Of the signals the frame carries."""
         message = self._messages.get(frame_key(frame))
         if message is None or frame.is_remote:
             return {}
@@ -119,7 +116,6 @@ class LiveDecoder:
         return [message.template for message in self._messages.values()]
 
     def inputs(self, frame: Frame) -> list[SignalInput]:
-        """The signals the frame carries, with their values."""
         message = self._messages.get(frame_key(frame))
         if message is None or frame.is_remote:
             return []
@@ -132,7 +128,6 @@ class LiveDecoder:
         return frame._replace(data=signal.insert(frame.data, signal.parse(text)))
 
     def signal_texts(self, frame: Frame) -> list[str]:
-        """One per signal in the frame, such as "EngineSpeed 2500 rpm"."""
         return [f"{name} {value}" for name, value in self.signal_values(frame).items()]
 
     def signal_values(self, frame: Frame, is_aligned: bool = False) -> dict[str, str]:

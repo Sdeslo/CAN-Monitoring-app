@@ -37,7 +37,7 @@ READ_TIMEOUT_S = 0.05
 WRITE_TIMEOUT_S = 1.0
 REPLY_TIMEOUT_S = 1.0
 RECEIVE_BUFFER_BYTES = 1 << 20
-MAX_LINE_BYTES = 139
+MAX_LINE_BYTES = 143
 # The adapter reports each frame it gives up on: without a new report, sending works again.
 SEND_PROBLEM_S = 2.0
 # Long enough for a refusal to arrive.
@@ -49,12 +49,16 @@ NO_UPDATE_MODE = (
 )
 
 FD_LENGTHS = (0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64)
+TIMESTAMP_DIGITS = 4
+TIMESTAMP_PERIOD_MS = 60_000
+# More than the adapter's crystal and the PC's clock drift apart, too little to show between frames.
+MAX_CLOCK_CORRECTION = 200e-6
+# A shorter difference can be a PC too busy to read.
+MAX_CLOCK_ERROR_S = 5.0
 HEX_DIGITS = frozenset(b"0123456789ABCDEFabcdef")
 
 
 class Port(Protocol):
-    """The part of serial.Serial used here."""
-
     @property
     def in_waiting(self) -> int: ...
     def read(self, size: int = 1) -> bytes: ...
@@ -71,7 +75,6 @@ def list_adapter_ports() -> list[tuple[str, str]]:
 
 
 def adapter_port_names() -> set[str]:
-    """Only the ports with the adapter's own USB ID."""
     return {p.device for p in list_ports.comports() if (p.vid, p.pid) == ADAPTER_USB_ID}
 
 
@@ -107,9 +110,46 @@ def format_frame(frame: Frame) -> str:
     return f"{head}{dlc:X}{frame.data.hex().upper()}"
 
 
-class _Link:
-    """Lines to and from the adapter."""
+def split_timestamp(line: bytes) -> tuple[bytes, int | None]:
+    """The line without its timestamp, and the timestamp in ms. None if it has no valid one."""
+    digits = line[-TIMESTAMP_DIGITS:]
+    if len(digits) == TIMESTAMP_DIGITS and HEX_DIGITS.issuperset(digits):
+        timestamp_ms = int(digits, 16)
+        if timestamp_ms < TIMESTAMP_PERIOD_MS:
+            return line[:-TIMESTAMP_DIGITS], timestamp_ms
+    return line, None
 
+
+class AdapterClock:
+    """Turns the adapter's timestamps, which start over every minute, into Unix time.
+
+    They space frames without the USB delays. The offset to the PC's clock is corrected so slowly
+    that the spacing stays right and time never goes back."""
+
+    def __init__(self) -> None:
+        self._offset_s: float | None = None
+        self._last_adapter_s = 0.0
+
+    def unix_time_s(self, timestamp_ms: int, read_time_s: float) -> float:
+        adapter_s = timestamp_ms / 1000
+        if self._offset_s is None:
+            self._offset_s = read_time_s - adapter_s
+        else:
+            period_s = TIMESTAMP_PERIOD_MS / 1000
+            # The PC's clock tells how many minutes went by, even after a long silence.
+            minutes = round((read_time_s - self._offset_s - adapter_s) / period_s)
+            adapter_s += minutes * period_s
+            error_s = read_time_s - self._offset_s - adapter_s
+            if abs(error_s) > MAX_CLOCK_ERROR_S:  # The PC's clock was changed.
+                self._offset_s += error_s
+            else:
+                limit_s = max(0.0, adapter_s - self._last_adapter_s) * MAX_CLOCK_CORRECTION
+                self._offset_s += max(-limit_s, min(limit_s, error_s))
+        self._last_adapter_s = adapter_s
+        return adapter_s + self._offset_s
+
+
+class _Link:
     def __init__(self, port: Port, clock: Callable[[], float] = time.time) -> None:
         self._port = port
         self._clock = clock
@@ -216,6 +256,7 @@ class SlcanBus:
         self._refused_s: float | None = None
         self._answer: _TerminationAnswer | None = None
         self._mode = settings.mode
+        self._adapter_clock: AdapterClock | None = None
         self.can_send = settings.mode is not Mode.LISTEN_ONLY
         self._damaged_count = 0
         try:
@@ -278,6 +319,10 @@ class SlcanBus:
 
     def _start(self, settings: BusSettings) -> None:
         self._link.identify()
+        # Older firmware refuses: its frames get the time the PC read them.
+        self._link.write("Z1\rV")
+        if not self._link.wait_for_version(lambda line: None):
+            self._adapter_clock = AdapterClock()
         self._link.write(
             f"{BITRATE_COMMANDS[settings.bitrate]}\r"
             f"{DATA_BITRATE_COMMANDS[settings.data_bitrate]}\r"
@@ -287,8 +332,18 @@ class SlcanBus:
             raise BusError("The adapter refused these settings.")
 
     def _take_frame(self, line: bytes, frames: list[Frame]) -> None:
-        frame = parse_frame(line, self._link.read_time_s)
+        time_s = self._link.read_time_s
+        timestamp_ms = None
+        if self._adapter_clock:
+            line, timestamp_ms = split_timestamp(line)
+            if timestamp_ms is None:
+                self._damaged_count += bool(line)
+                return
+        frame = parse_frame(line, time_s)
         if frame:
+            if self._adapter_clock and timestamp_ms is not None:
+                time_s = self._adapter_clock.unix_time_s(timestamp_ms, time_s)
+                frame = frame._replace(time_s=time_s)
             frames.append(frame._replace(is_sent=self._mode is Mode.LOOPBACK))
         elif line:
             self._damaged_count += 1

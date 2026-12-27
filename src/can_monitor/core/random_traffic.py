@@ -1,5 +1,3 @@
-"""Random frames, to load a bus."""
-
 import random
 from dataclasses import dataclass, field
 

@@ -10,8 +10,6 @@ MAX_VALUES = 500_000
 
 
 class History:
-    """The last minutes of one signal."""
-
     def __init__(self) -> None:
         self._times_s = array("d")
         self._values = array("d")

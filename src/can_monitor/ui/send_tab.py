@@ -174,10 +174,7 @@ class SendTab(QWidget):
         button.clicked.connect(lambda: slot())
         return button
 
-    # Following the connection and the database
-
     def refresh(self, session: Session | None, bus_load: str) -> None:
-        """Called regularly by the window."""
         is_connected = session is not None and session.state is SessionState.CONNECTED
         sender = session.sender if is_connected else None
         if sender is not self._sender:
@@ -224,14 +221,11 @@ class SendTab(QWidget):
                 item.setCheckState(Qt.Checked if entry.is_repeating else Qt.Unchecked)
         self.repeating_changed.emit(repeating)
 
-    # Sending
-
     def _send_once(self, entry: _Entry) -> None:
         if self._sender:
             self._sender.send_once(entry.key, entry.frame)
 
     def _apply(self, entry: _Entry) -> None:
-        """Hands a change to the sender."""
         if self._sender is None:
             entry.is_repeating = False
         elif entry.is_repeating:
@@ -249,8 +243,6 @@ class SendTab(QWidget):
     def _end_repeats(self) -> None:
         for entry in self._entries:
             entry.is_repeating = False
-
-    # The list
 
     def add(self, frame: Frame, period_ms: int = DEFAULT_CYCLE_MS) -> None:
         entry = _Entry(next(self._keys), frame, period_ms)
@@ -341,8 +333,6 @@ class SendTab(QWidget):
         dialog = RawMessageDialog(self)
         if dialog.exec():
             self.add(dialog.frame)
-
-    # The signals of the selected message
 
     def _selected(self) -> int | None:
         rows = {index.row() for index in self._table.selectedIndexes()}

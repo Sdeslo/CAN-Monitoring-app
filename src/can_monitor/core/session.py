@@ -38,7 +38,6 @@ class Session:
 
     @property
     def bus(self) -> Bus | None:
-        """While connected."""
         return self._bus if self.state is SessionState.CONNECTED else None
 
     @property

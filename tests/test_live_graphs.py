@@ -86,6 +86,39 @@ def test_rescale_brings_a_zoomed_graph_back_to_its_signal(graphs):
     assert plot.viewRange()[1][0] <= 1000 and plot.viewRange()[1][1] >= 2000
 
 
+def test_one_graph_holds_every_signal_and_splits_again(graphs):
+    recent = [engine(1, 4000, gear=1), engine(2, 8000, gear=1)]
+    graphs.set_layout("One graph")
+    graphs.toggle(SPEED, recent)
+    graphs.toggle(GEAR, recent)
+    graphs.record([engine(3, 4000, gear=2)])
+    graphs.refresh(is_live=True)
+    plots = {id(graph.plot) for graph in graphs._graphs}
+    assert len(plots) == 1
+    assert curve(graphs, 0) == [(1, 1000), (2, 2000), (3, 1000)]
+    # Its number, not its place among the states.
+    assert curve(graphs, 1) == [(1, 1), (2, 1), (3, 2)]
+    assert graphs._legend.isVisible()
+    assert all(graph.title in graphs._legend.text() for graph in graphs._graphs)
+
+    graphs.set_layout("One graph per signal")
+    assert not graphs._legend.isVisible()
+    assert len({id(graph.plot) for graph in graphs._graphs}) == 2
+    assert curve(graphs, 1) == [(1, 0), (2, 0), (3, 1)]
+
+
+def test_a_paused_zoom_survives_a_change_of_layout(graphs):
+    graphs.toggle(SPEED, [engine(1), engine(9)])
+    graphs.toggle(GEAR, [engine(1), engine(9)])
+    graphs.refresh(is_live=True)
+    graphs.refresh(is_live=False)
+    graphs._graphs[0].plot.setXRange(2, 4, padding=0)
+    graphs.set_layout("One graph")
+    assert graphs._graphs[0].plot.viewRange()[0] == pytest.approx([2, 4])
+    graphs.rescale()
+    assert graphs._graphs[0].plot.viewRange()[0] == pytest.approx([0, 30])
+
+
 def test_a_multiplexed_signal_only_has_points_from_the_frames_that_carry_it(graphs):
     def frame(time_s, selector):
         return Frame(time_s, 0x18FE_F0E5, bytes([selector, 100, 0]), 3, is_extended=True)

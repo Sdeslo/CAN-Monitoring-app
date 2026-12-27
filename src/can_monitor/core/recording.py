@@ -91,7 +91,6 @@ class Recording:
             yield chunk
 
     def close(self) -> None:
-        """Deletes it."""
         self.stop()
         self._file.close()
 

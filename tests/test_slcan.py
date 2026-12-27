@@ -1,27 +1,37 @@
+import random
 import threading
 import time
 from contextlib import nullcontext
+from itertools import pairwise
 
 import pytest
 
 from can_monitor.buses import slcan
 from can_monitor.buses.bus import BusError, BusSettings, Mode, SendError
-from can_monitor.buses.slcan import SlcanBus, format_frame, parse_frame
+from can_monitor.buses.slcan import AdapterClock, SlcanBus, format_frame, parse_frame
 from can_monitor.core.frame import Frame
 
 SETTINGS = BusSettings(bitrate=500_000, data_bitrate=2_000_000, mode=Mode.NORMAL)
 
 
 class FakePort:
-    """Answers commands like the firmware, and sends `frames` once the channel is open."""
+    """Answers commands like the firmware, and sends `frames` once the channel is open. Its
+    firmware is too old for timestamps, unless told otherwise."""
 
-    def __init__(self, frames: bytes = b"", refuse: bytes | None = None, is_silent: bool = False):
+    def __init__(
+        self,
+        frames: bytes = b"",
+        refuse: bytes | None = None,
+        is_silent: bool = False,
+        has_timestamps: bool = False,
+    ):
         self.commands: list[bytes] = []
         self.is_closed = False
         self.incoming = b""
         self._frames = frames
         self._refuse = refuse
         self._is_silent = is_silent
+        self._has_timestamps = has_timestamps
 
     @property
     def in_waiting(self) -> int:
@@ -36,7 +46,7 @@ class FakePort:
             self.commands.append(command)
             if self._is_silent:
                 continue
-            if command == self._refuse:
+            if command == self._refuse or (command == b"Z1" and not self._has_timestamps):
                 self.incoming += b"\a"
             elif command in (b"O", b"L"):
                 self.incoming += self._frames
@@ -101,6 +111,77 @@ def test_a_damaged_line_is_counted():
     port.incoming = b"t12AA\r"
     assert bus.read() == []
     assert bus.malformed_count == 1
+
+
+def test_the_adapters_timestamps_space_the_frames_instead_of_the_usb_delays():
+    now_s = 1000.0
+    port = FakePort(has_timestamps=True)
+    bus = SlcanBus(port, SETTINGS, clock=lambda: now_s)
+    # 59.990 s, then 10 ms later, when the adapter's count starts over.
+    port.incoming = b"t1231AAEA56\r"
+    frames = bus.read()
+    now_s = 1000.017
+    port.incoming = b"t1231BB0000\rr12380005\r"
+    frames += bus.read()
+    assert [frame.time_s for frame in frames] == pytest.approx([1000.0, 1000.010, 1000.015])
+    assert [frame.data for frame in frames] == [b"\xaa", b"\xbb", b""]
+    assert bus.malformed_count == 0
+    assert port.commands.index(b"Z1") < port.commands.index(b"O")
+
+
+def test_an_adapter_without_timestamps_still_connects():
+    port = FakePort()
+    bus = SlcanBus(port, SETTINGS, clock=lambda: 5.0)
+    port.incoming = b"t1231AA\r"
+    assert bus.read() == [Frame(5.0, 0x123, b"\xaa", 1)]
+
+
+@pytest.mark.parametrize("line", [b"t1231AA", b"t1231AAEA60", b"t1231AA00G0", b"t1231A0000", b"12"])
+def test_a_line_with_a_damaged_timestamp_is_counted(line):
+    port = FakePort(has_timestamps=True)
+    bus = SlcanBus(port, SETTINGS)
+    port.incoming = line + b"\r"
+    assert bus.read() == []
+    assert bus.malformed_count == 1
+
+
+def test_the_longest_frame_fits_with_its_timestamp():
+    port = FakePort(has_timestamps=True)
+    bus = SlcanBus(port, SETTINGS)
+    port.incoming = b"B00000100F" + b"01" * 64 + b"1234"
+    assert bus.read() == []
+    port.incoming = b"\r"
+    assert [frame.length for frame in bus.read()] == [64]
+    assert bus.malformed_count == 0
+
+
+def test_the_adapters_clock_follows_a_drifting_pc_clock_without_disturbing_the_spacing():
+    """Three hours of a frame every 100 ms, 80 ppm of drift and up to 8 ms of USB delay."""
+    clock, delays = AdapterClock(), random.Random(1)
+    count = 3 * 36_000
+    true_times_s = [1_000_000 + i * 0.1 * (1 + 80e-6) for i in range(count)]
+    times_s = [
+        clock.unix_time_s(i * 100 % 60_000, true_times_s[i] + delays.uniform(0, 0.008))
+        for i in range(count)
+    ]
+    steps_s = [b - a for a, b in pairwise(times_s)]
+    assert min(steps_s) > 0.0999 and max(steps_s) < 0.1001
+    assert max(abs(a - b) for a, b in zip(times_s, true_times_s, strict=True)) < 0.010
+
+
+def test_the_adapters_clock_survives_a_long_silence_and_a_changed_pc_clock():
+    clock = AdapterClock()
+    assert clock.unix_time_s(1_000, 5_000.0) == 5_000.0
+    # 10 minutes and 2 s later, read 3 ms late.
+    assert clock.unix_time_s(3_000, 5_602.003) == pytest.approx(5_602.0, abs=0.004)
+    # The PC's clock is set one hour back.
+    assert clock.unix_time_s(4_000, 2_003.0) == pytest.approx(2_003.0, abs=0.004)
+
+
+def test_a_pc_that_reads_late_does_not_move_the_frames():
+    clock = AdapterClock()
+    clock.unix_time_s(0, 5_000.0)
+    assert clock.unix_time_s(100, 5_002.0) == pytest.approx(5_000.1, abs=0.001)
 
 
 def test_frames_that_arrive_while_connecting_are_kept():

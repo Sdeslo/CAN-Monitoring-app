@@ -3,8 +3,8 @@ from typing import NamedTuple
 
 class Frame(NamedTuple):
     time_s: float
-    """When the PC received it (Unix time). The adapter does not timestamp frames, so USB delays
-    of a few milliseconds are included."""
+    """Unix time. From the adapter's clock when it timestamps frames, else when the PC received it,
+    a few milliseconds of USB delay included."""
     can_id: int
     data: bytes
     length: int

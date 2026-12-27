@@ -117,7 +117,6 @@ class BitLayout(QWidget):
         return None if not owners or is_overlap else self._shown(owners)
 
     def _paint_names(self, painter: QPainter) -> None:
-        """Each signal's name over its first run of cells within a row."""
         named = set()
         for row in range(self._message.length):
             column = 0

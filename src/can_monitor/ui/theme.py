@@ -238,7 +238,6 @@ def fixed_font() -> QFont:
 
 
 def set_kind(widget: QWidget, kind: str) -> None:
-    """Picks the style sheet rules for this kind of widget."""
     if widget.property("kind") != kind:
         widget.setProperty("kind", kind)
         # Qt only looks at properties when it polishes a widget.
@@ -260,7 +259,6 @@ def arrow(name: str) -> QIcon:
 
 
 def tick_box(color: QColor | None) -> QIcon:
-    """Ticked and filled with the color, or empty without one."""
     box = '<rect x="4" y="4" width="16" height="16" rx="3"'
     if color is None:
         return QIcon(_render(f'{box} fill="none" stroke="{ARROW_COLOR}" stroke-width="1.8"/>'))

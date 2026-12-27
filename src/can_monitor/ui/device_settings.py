@@ -1,5 +1,3 @@
-"""The Device settings tab: the termination and the firmware of our own adapter."""
-
 import logging
 import threading
 import time
@@ -182,8 +180,6 @@ class DeviceSettings(QWidget):
         self._flash.setToolTip("Disconnect in the Monitor tab first." if is_connected else "")
         self._progress.setVisible(self.is_flashing)
 
-    # Termination
-
     def _forget_termination(self) -> None:
         # The adapter has no command to read it back.
         _show(
@@ -209,8 +205,6 @@ class DeviceSettings(QWidget):
         if is_enabled:
             text += " It stays on until you switch it off or unplug the adapter."
         _show(self._termination_status, text, "success")
-
-    # Firmware
 
     def _choose_file(self) -> None:
         name, _ = QFileDialog.getOpenFileName(
