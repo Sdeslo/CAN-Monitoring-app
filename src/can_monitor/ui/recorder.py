@@ -1,17 +1,15 @@
 import logging
-import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
 
-from PySide6.QtCore import QEventLoop, QStandardPaths, Qt, QTimer
+from PySide6.QtCore import QStandardPaths, Qt
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
     QFileDialog,
     QHBoxLayout,
     QLabel,
     QMessageBox,
-    QProgressDialog,
     QToolButton,
     QWidget,
 )
@@ -28,6 +26,7 @@ from can_monitor.logs.export import (
     LogFormat,
     save,
 )
+from can_monitor.ui.progress import Progress, run_with_progress
 from can_monitor.ui.theme import set_icon, set_kind
 
 logger = logging.getLogger(__name__)
@@ -35,8 +34,6 @@ RECORD_HINT = (
     "Record every frame from now on, also those the filter hides or that come while paused "
     "(Ctrl+R).\nThe format is chosen when saving."
 )
-PROGRESS_STEPS = 1000
-POLL_PERIOD_MS = 40
 
 
 class Recorder(QWidget):
@@ -140,60 +137,38 @@ class Recorder(QWidget):
     def _write(
         self, log_format: LogFormat, path: Path, document: Document, decoder: LiveDecoder
     ) -> bool:
-        progress = QProgressDialog(f"Saving {path.name}…", "Cancel", 0, PROGRESS_STEPS, self)
-        # The database must not change meanwhile, so the rest of the window waits from the start.
-        progress.setWindowModality(Qt.ApplicationModal)
-        progress.setWindowTitle("Save the recording")
-        progress.setAutoClose(False)
-        progress.setAutoReset(False)
-        done = [0.0]
-        export = Export(
-            self._recording,
-            path,
-            document.database,
-            decoder,
-            progress=lambda share: done.__setitem__(0, share),
-            is_cancelled=progress.wasCanceled,
-        )
-        errors: list[str] = []
+        left_out_count = 0
 
-        def work() -> None:
-            try:
-                save(log_format, export)
-            except ExportCancelled:
-                errors.append("")
-            except ExportError as error:
-                errors.append(str(error))
-            except Exception:
-                logger.exception("Saving the recording to %s failed.", path)
-                errors.append("Unexpected error. The details are in the console.")
+        def work(progress: Progress) -> None:
+            nonlocal left_out_count
+            export = Export(
+                self._recording,
+                path,
+                document.database,
+                decoder,
+                progress=lambda share: setattr(progress, "share", share),
+                is_cancelled=progress.is_cancelled,
+            )
+            save(log_format, export)
+            left_out_count = export.left_out_count
 
-        thread = threading.Thread(target=work, name="save-recording")
-        loop = QEventLoop()
-
-        def poll() -> None:
-            progress.setValue(int(done[0] * PROGRESS_STEPS))
-            if not thread.is_alive():
-                loop.quit()
-
-        timer = QTimer()
-        timer.timeout.connect(poll)
-        timer.start(POLL_PERIOD_MS)
-        progress.show()
-        thread.start()
-        loop.exec()
-        timer.stop()
-        progress.close()
-        progress.deleteLater()
-
-        if errors:
-            if errors[0]:
-                QMessageBox.warning(self, "Save the recording", errors[0])
+        title = "Save the recording"
+        try:
+            # The database can't change meanwhile, because the rest of the window waits.
+            run_with_progress(self, title, f"Saving {path.name}…", work)
+        except ExportCancelled:
+            return False
+        except ExportError as error:
+            QMessageBox.warning(self, title, str(error))
+            return False
+        except Exception:
+            logger.exception("Saving the recording to %s failed.", path)
+            QMessageBox.warning(self, title, "Unexpected error. The details are in the console.")
             return False
         self._is_saved = True
         text = f"Saved: {path.name}"
-        if export.left_out_count:
-            text += f" ({export.left_out_count:,} frames left out: not in the DBC file)"
+        if left_out_count:
+            text += f" ({left_out_count:,} frames left out: not in the DBC file)"
         self._show(text, "success")
         self._status.setToolTip(str(path))
         return True

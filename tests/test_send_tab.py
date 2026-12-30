@@ -12,7 +12,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 from can_monitor.core.frame import Frame
 from can_monitor.core.session import SessionState
 from can_monitor.ui.main_window import SIMULATED, MainWindow
-from can_monitor.ui.send_tab import DATA, PERIOD, REPEAT, SEND, parse_data
+from can_monitor.ui.send_tab import DATA, MESSAGE, PERIOD, RANDOM, REPEAT, SEND, parse_data
 
 SAMPLE = Path(__file__).parent / "data" / "sample.dbc"
 TIMEOUT_S = 5
@@ -199,3 +199,78 @@ def test_a_load_with_wrong_settings_does_not_start(window):
         load._start.click()
         assert not load.is_running and "Must be from" in load._status.text()
         box.setText(before)
+
+
+def add_node(tab, name: str) -> None:
+    tab._show_nodes()
+    tab._node_menu.close()
+    next(a for a in tab._node_menu.actions() if a.text().startswith(name)).trigger()
+
+
+def test_a_node_adds_its_messages_once_and_they_start_together(window):
+    tab = window.send_tab
+    add(window, "EngineData")
+    add_node(tab, "ECU")
+    add_node(tab, "ECU")
+    names = [tab._table.item(row, MESSAGE).text() for row in range(tab._table.rowCount())]
+    assert names == ["EngineData", "J1939Like", "FdBig"]
+    connect(window)
+    time.sleep(0.05)
+    assert all_sent(window) == []
+    tab._start_all.click()
+    wait_until(lambda: {f.can_id for f in all_sent(window)} == {0x100, 0x18FEF0E5, 0x400})
+    assert window.page_buttons.button(1).text() == "Send (3)"
+
+
+def test_random_values_change_each_time_and_the_typed_ones_come_back(window):
+    tab = window.send_tab
+    add_node(tab, "ECU")
+    type_value(tab, "EngineSpeed", "2500")
+    typed = tab._table.item(0, DATA).text()
+    connect(window)
+    tab._start_all.click()
+    tab._randomize_all.click()
+    assert not value_field(tab, "EngineSpeed").isEnabled()
+    wait_until(lambda: len({frame.data for frame in sent(window, 0x100)}) > 5)
+    tab._randomize_all.click()
+    assert tab._table.item(0, DATA).text() == typed
+    wait_until(lambda: sent(window, 0x100)[-1].data == bytes.fromhex(typed))
+
+
+def test_random_values_on_a_real_adapter_need_one_yes(window, monkeypatch):
+    tab, answers = window.send_tab, []
+    add_node(tab, "ECU")
+    connect(window)
+    tab.load_test.is_simulated = False
+    monkeypatch.setattr(QMessageBox, "warning", lambda *_: answers.append(1) or QMessageBox.Cancel)
+    tab._randomize_all.click()
+    assert answers == []
+    tab._start_all.click()
+    tab._table.item(0, REPEAT).setCheckState(Qt.Checked)
+    tab._table.cellWidget(0, SEND).click()
+    time.sleep(0.05)
+    assert len(answers) == 3 and all_sent(window) == []
+    assert tab._table.item(0, REPEAT).checkState() == Qt.Unchecked
+    monkeypatch.setattr(QMessageBox, "warning", lambda *_: answers.append(1) or QMessageBox.Ok)
+    tab._start_all.click()
+    tab._table.cellWidget(0, SEND).click()
+    wait_until(lambda: all_sent(window))
+    assert len(answers) == 4
+
+
+def test_a_random_message_stops_when_its_dbc_file_goes(window, tmp_path):
+    tab = window.send_tab
+    add(window, "EngineData")
+    connect(window)
+    tab._table.item(0, RANDOM).setCheckState(Qt.Checked)
+    tab._table.item(0, REPEAT).setCheckState(Qt.Checked)
+    wait_until(lambda: sent(window, 0x100))
+    other = tmp_path / "other.dbc"
+    other.write_text('VERSION ""\nBU_: A\n')
+    tab.database_choice.open_file(other)
+    wait_until(lambda: tab._table.item(0, REPEAT).checkState() == Qt.Unchecked)
+    time.sleep(0.05)
+    count = len(sent(window, 0x100))
+    time.sleep(0.05)
+    assert len(sent(window, 0x100)) == count
+    assert not tab._table.item(0, RANDOM).flags() & Qt.ItemIsEnabled

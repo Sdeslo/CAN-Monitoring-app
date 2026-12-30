@@ -37,6 +37,14 @@ class DatabaseChoice(QComboBox):
         path = self._editor_document().path
         self.setItemText(EDITOR, f"Database editor ({path.name})" if path else "Database editor")
 
+    def use_file(self, path: Path) -> None:
+        """The editor's database if it is this file, to follow its edits."""
+        editor_path = self._editor_document().path
+        if editor_path and editor_path.resolve() == path.resolve():
+            self._choose(EDITOR)
+        else:
+            self.open_file(path)
+
     def open_file(self, path: Path) -> None:
         try:
             document = Document.open(path)

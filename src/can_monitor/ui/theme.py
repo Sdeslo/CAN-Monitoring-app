@@ -162,6 +162,8 @@ ICONS = {
     "rescale": "M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5",
     "send": "M21 3L3 10l7 3 3 7zM10 13L21 3",
     "record": "M12 5a7 7 0 1 0 0 14a7 7 0 1 0 0-14z",
+    "start": "M8 5l11 7-11 7z",
+    "random": "M3 7h4l10 10h4M18 14l3 3-3 3M3 17h4l3-3M14 10l3-3h4M18 4l3 3-3 3",
     "stop": "M7 7h10v10H7z",
     "device": "M9 3v5M15 3v5M6 8h12v5a6 6 0 0 1-12 0zM12 19v3",
     "add": "M12 5v14M5 12h14",

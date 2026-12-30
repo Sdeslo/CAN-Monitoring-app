@@ -19,12 +19,18 @@ from PySide6.QtGui import (
     QPixmap,
     QShortcut,
 )
-from PySide6.QtWidgets import QAbstractItemView, QApplication, QTableView
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
+    QHeaderView,
+    QTableView,
+    QTableWidget,
+)
 
 from can_monitor.core.frame import Frame
 from can_monitor.core.traffic import TRACE_MAX_FRAMES, IdSummary
 from can_monitor.database.live import SEPARATOR, LiveDecoder, SignalKey, frame_key
-from can_monitor.ui.theme import ICON_PIXELS, arrow, fixed_font, tick_box
+from can_monitor.ui.theme import ICON_PIXELS, arrow, fixed_font, set_kind, tick_box
 
 type AnyIndex = QModelIndex | QPersistentModelIndex
 NO_PARENT = QModelIndex()
@@ -383,3 +389,20 @@ def make_expandable(view: QTableView, table: IdTable) -> None:
         shortcut = QShortcut(QKeySequence(key), view)
         shortcut.setContext(Qt.WidgetShortcut)
         shortcut.activated.connect(lambda: table.toggle(view.currentIndex()))
+
+
+def make_editor_table(headers: tuple[str, ...], widths: tuple[int, ...]) -> QTableWidget:
+    table = QTableWidget(0, len(headers))
+    set_kind(table, "editor")
+    table.setHorizontalHeaderLabels(headers)
+    table.setShowGrid(False)
+    table.setSelectionBehavior(QAbstractItemView.SelectRows)
+    table.verticalHeader().hide()
+    table.verticalHeader().setDefaultSectionSize(2 * ROW_PADDING_PX + table.fontMetrics().height())
+    header: QHeaderView = table.horizontalHeader()
+    header.setStretchLastSection(True)
+    header.setHighlightSections(False)
+    header.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+    for column, width in enumerate(widths):
+        table.setColumnWidth(column, width)
+    return table

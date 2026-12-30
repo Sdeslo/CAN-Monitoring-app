@@ -3,7 +3,7 @@ import time
 
 from can_monitor.buses.bus import SendError
 from can_monitor.core.frame import Frame
-from can_monitor.core.sender import LOAD_MAX_WAITING, Sender
+from can_monitor.core.sender import MAX_WAITING, Sender
 
 A, B = Frame(0, 1, b"\1", 1), Frame(0, 1, b"\2", 1)
 
@@ -95,5 +95,16 @@ def test_a_load_waits_while_the_bus_is_behind():
     sender = Sender(sent.append, waiting_count=lambda: len(sent))
     sender.start_load(lambda: B, lambda frame: 0.0001)
     time.sleep(0.1)
-    assert len(sent) == LOAD_MAX_WAITING
+    assert len(sent) == MAX_WAITING
+    sender.close()
+
+
+def test_a_repeat_can_make_a_new_frame_each_time_and_survives_a_broken_one():
+    sent, values = [], iter(range(5))
+    sender = Sender(sent.append)
+    sender.repeat("a", lambda: Frame(0, 1, bytes([next(values)]), 1), 0.002)
+    wait_until(lambda: sender.problem)
+    assert [frame.data[0] for frame in sent] == [0, 1, 2, 3, 4]
+    sender.send_once("b", B)
+    wait_until(lambda: sent[-1] == B)
     sender.close()

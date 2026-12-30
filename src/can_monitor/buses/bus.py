@@ -87,6 +87,8 @@ class Bus(Protocol):
 
     can_send: bool
     """False in listen-only mode, which must never drive the bus."""
+    can_send_fd: bool
+    """CAN FD frames, when can_send is true."""
 
     @property
     def unconfirmed_count(self) -> int:

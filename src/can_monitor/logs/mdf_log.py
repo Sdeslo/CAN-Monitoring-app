@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 from asammdf import MDF
@@ -12,6 +13,7 @@ from can_monitor.database.fields import physical_value_names
 from can_monitor.database.layout import signal_bits
 
 MAX_BYTES = 64
+MAX_CLASSIC_BYTES = 8
 MAX_VALUE_NAMES = 256
 FD_LENGTHS = (0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64)
 EXTENDED_FLAG = 0x8000_0000
@@ -47,6 +49,21 @@ class Frames:
 
     def __len__(self) -> int:
         return len(self.ids)
+
+
+class BusFrames(NamedTuple):
+    """What Frames leaves out too: remote frames, and what sending a frame again needs."""
+
+    timestamps: np.ndarray
+    ids: np.ndarray
+    is_extended: np.ndarray
+    lengths: np.ndarray
+    data: np.ndarray
+    channels: np.ndarray
+    is_remote: np.ndarray
+    is_fd: np.ndarray
+    has_bit_rate_switch: np.ndarray
+    is_sent: np.ndarray
 
 
 @dataclass
@@ -89,12 +106,46 @@ class LogFile:
     def frames(self) -> Frames | None:
         """All raw CAN frames, in time order, or None when the log has none."""
         parts = [self._group_frames(group) for group, _ in self._where("CAN_DataFrame.ID")]
-        parts = [part for part in parts if part is not None and len(part)]
+        parts = [part for part in parts if len(part)]
         if not parts:
             return None
         joined = Frames(*(np.concatenate([getattr(p, f) for p in parts]) for f in _FRAME_FIELDS))
         order = np.argsort(joined.timestamps, kind="stable")
         return Frames(*(getattr(joined, f)[order] for f in _FRAME_FIELDS))
+
+    def bus_frames(self) -> list[BusFrames]:
+        """Per channel group, each in time order."""
+        return [
+            self._bus_group(group, event)
+            for event in ("CAN_DataFrame", "CAN_RemoteFrame")
+            for group, _ in self._where(f"{event}.ID")
+        ]
+
+    def _bus_group(self, group: int, event: str) -> BusFrames:
+        frames = self._group_frames(group, event)
+        count, is_remote = len(frames), event == "CAN_RemoteFrame"
+
+        def flags(name: str) -> np.ndarray:
+            values = self._component(f"{event}.{name}", group)
+            if values is None:
+                return np.zeros(count, dtype=bool)
+            if values.dtype.kind == "S":  # Dir can be written as Rx and Tx.
+                return np.char.lower(values) == b"tx"
+            return values.astype(bool)
+
+        channels = self._component(f"{event}.BusChannel", group)
+        return BusFrames(
+            frames.timestamps,
+            frames.ids,
+            frames.is_extended,
+            frames.lengths,
+            frames.data,
+            np.ones(count, dtype=np.uint8) if channels is None else channels.astype(np.uint8),
+            np.full(count, is_remote),
+            flags("EDL") | (frames.lengths > MAX_CLASSIC_BYTES),
+            flags("BRS"),
+            flags("Dir"),
+        )
 
     def channels(self) -> list[ChannelRef]:
         """Channels that are already signals, such as a log decoded by its logger."""
@@ -137,18 +188,19 @@ class LogFile:
             return None
         return self._mdf.get(name, group=group, index=indexes[0]).samples
 
-    def _group_frames(self, group: int) -> Frames | None:
-        index = next(i for g, i in self._where("CAN_DataFrame.ID") if g == group)
-        id_signal = self._mdf.get("CAN_DataFrame.ID", group=group, index=index)
+    def _group_frames(self, group: int, event: str = "CAN_DataFrame") -> Frames:
+        index = next(i for g, i in self._where(f"{event}.ID") if g == group)
+        id_signal = self._mdf.get(f"{event}.ID", group=group, index=index)
         raw_ids = id_signal.samples.astype(np.uint64)
-        data = _byte_rows(self._component("CAN_DataFrame.DataBytes", group), len(raw_ids))
-        ide = self._component("CAN_DataFrame.IDE", group)
+        data = _byte_rows(self._component(f"{event}.DataBytes", group), len(raw_ids))
+        ide = self._component(f"{event}.IDE", group)
         is_extended = (raw_ids & EXTENDED_FLAG) != 0
         if ide is not None:
             is_extended |= ide.astype(bool)
-        lengths = self._component("CAN_DataFrame.DataLength", group)
-        if lengths is None:
-            dlc = self._component("CAN_DataFrame.DLC", group)
+        lengths = self._component(f"{event}.DataLength", group)
+        # A remote frame has no data, only a length it announces.
+        if lengths is None or event == "CAN_RemoteFrame":
+            dlc = self._component(f"{event}.DLC", group)
             lengths = (
                 np.take(FD_LENGTHS, np.clip(dlc.astype(int), 0, 15))
                 if dlc is not None

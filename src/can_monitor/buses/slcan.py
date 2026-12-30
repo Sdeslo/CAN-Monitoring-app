@@ -327,6 +327,7 @@ class SlcanBus:
 
     # Not known, but writing to the adapter waits when the bus is behind.
     unconfirmed_count = 0
+    can_send_fd = True
 
     @property
     def send_problem(self) -> str:

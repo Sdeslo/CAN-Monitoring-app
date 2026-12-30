@@ -110,7 +110,7 @@ class VendorBus:
         clock: Callable[[], float] = time.time,
     ) -> None:
         self.can_send = can_send
-        self._is_fd = is_fd
+        self.can_send_fd = is_fd
         self._send_lock = threading.Lock()
         # When each frame that hasn't reached the bus yet was handed to the driver.
         self._unconfirmed_s: deque[float] = deque()
@@ -154,7 +154,7 @@ class VendorBus:
     def send(self, frame: Frame) -> None:
         if not self.can_send:
             raise SendError("Listen only never sends.")
-        if frame.is_fd and not self._is_fd:
+        if frame.is_fd and not self.can_send_fd:
             raise SendError("This connection can't send CAN FD frames.")
         message = can.Message(
             arbitration_id=frame.can_id,

@@ -6,9 +6,11 @@ the database doesn't expect.
 """
 
 import math
+import random
 import struct
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
+from functools import cached_property
 from typing import NamedTuple
 
 from cantools.database.can import Message, Signal
@@ -23,7 +25,10 @@ MAX_VALUE_WIDTH = 12
 # Numbers with more digits than any signal can hold, which would take forever to compute.
 MAX_EXPONENT = 40
 DEFAULT_CYCLE_MS = 100
+# For signals without a range: any bits at all would mostly give absurd numbers.
+RANDOM_FLOATS = (0.0, 100.0)
 FLOAT_FORMATS = {16: ">e", 32: ">f", 64: ">d"}
+LARGEST_FLOATS = {16: 65504, 32: int(3.4028234e38), 64: int(1.7976931348623157e308)}
 
 
 class SignalKey(NamedTuple):
@@ -115,6 +120,41 @@ class LiveDecoder:
         """One per message, to send it."""
         return [message.template for message in self._messages.values()]
 
+    def templates_by_node(self) -> dict[str, list[MessageTemplate]]:
+        """The messages each node sends, in the file's order. Those without a sender are under
+        an empty name."""
+        nodes = {node.name: [] for node in self._document.database.nodes}
+        for message in self._messages.values():
+            for name in message.senders or [""]:
+                nodes.setdefault(name, []).append(message.template)
+        return nodes
+
+    def random_frame(self, frame: Frame) -> Frame:
+        """The frame with a random value in each of its signals, within their range."""
+        return frame._replace(data=self._messages[frame_key(frame)].random_data(frame.data))
+
+    def parse_value(self, frame: Frame, name: str, text: str) -> float:
+        """The physical value of a value name or a number, rounded like the signal does. Raises
+        ValueError with a message for the user."""
+        message = self._messages.get(frame_key(frame))
+        signal = message.by_name.get(name) if message else None
+        if signal is None:
+            raise ValueError(f"the DBC file has no signal {name} in this message")
+        return signal.physical(signal.parse(text))
+
+    def value_text(self, frame: Frame, name: str, value: float) -> str:
+        message = self._messages.get(frame_key(frame))
+        signal = message.by_name.get(name) if message else None
+        if signal is None:
+            return f"{value:.6g}"
+        return signal.physical_names.get(value) or f"{value:.6g} {signal.unit}".rstrip()
+
+    def signal_bits(self, frame: Frame, name: str) -> bytes | None:
+        """The bits a signal has in its message, set in otherwise empty data. None without it."""
+        message = self._messages.get(frame_key(frame))
+        signal = message.by_name.get(name) if message else None
+        return signal.bits() if signal else None
+
     def inputs(self, frame: Frame) -> list[SignalInput]:
         message = self._messages.get(frame_key(frame))
         if message is None or frame.is_remote:
@@ -143,11 +183,20 @@ class LiveDecoder:
 class _LiveMessage:
     def __init__(self, message: Message) -> None:
         self.name = message.name
+        self.senders = list(message.senders)
         self._signals = [_LiveSignal(signal) for signal in message.signals]
         self.signal_names = [signal.name for signal in self._signals]
         self.is_multiplexed = any(signal.multiplexer_ids for signal in self._signals)
         self.value_width = max((signal.width for signal in self._signals), default=0)
         self.by_name = {signal.name: signal for signal in self._signals}
+        self._multiplexer_values: dict[str, list[int]] = {}
+        for signal in self._signals:
+            multiplexer = self.by_name.get(signal.multiplexer)
+            if multiplexer and signal.multiplexer_ids:
+                self._multiplexer_values.setdefault(multiplexer.name, []).extend(
+                    value for value in signal.multiplexer_ids if multiplexer.can_hold(value)
+                )
+        self._multiplexers_first = sorted(self._signals, key=self._depth)
         self._message = message
         self.definition = (message.name, *(signal.definition for signal in self._signals))
 
@@ -170,6 +219,22 @@ class _LiveMessage:
             has_bit_rate_switch=message.is_fd,
         )
         return MessageTemplate(self.name, frame, message.cycle_time or DEFAULT_CYCLE_MS)
+
+    def random_data(self, data: bytes) -> bytes:
+        for signal in self._multiplexers_first:
+            if self._is_present(signal, _bits(data)):
+                values = self._multiplexer_values.get(signal.name)
+                raw = random.choice(values) if values else signal.random_raw()
+                data = signal.insert(data, raw)
+        return data
+
+    def _depth(self, signal: "_LiveSignal") -> int:
+        """How many multiplexers decide whether the signal is there."""
+        depth = 0
+        while signal and signal.multiplexer_ids and depth < len(self._signals):
+            signal = self.by_name.get(signal.multiplexer)
+            depth += 1
+        return depth
 
     def raw_values(self, data: bytes) -> list[tuple["_LiveSignal", int]]:
         bits = _bits(data)
@@ -257,6 +322,56 @@ class _LiveSignal:
         number = int.from_bytes(data, order) & ~mask | raw << shift
         return number.to_bytes(len(data), order)
 
+    def bits(self) -> bytes:
+        return self.insert(bytes(math.ceil(self.bits_needed / 8)), (1 << self._length) - 1)
+
+    def random_raw(self) -> int:
+        if self._is_float:
+            low, high = self._random_ends
+            share = random.random()
+            value = low * (1 - share) + high * share
+        elif self._random_states:
+            value = random.choice(self._random_states)
+        else:
+            value = random.randint(*self._random_ends)
+        return self.to_raw(value)
+
+    @cached_property
+    def _random_ends(self) -> tuple[int, int] | tuple[float, float]:
+        """The lowest and highest random values, before the factor and the offset."""
+        ends = (self._minimum, self._maximum) if self._has_range and self._scale else ()
+        if not all(map(math.isfinite, ends)):
+            ends = ()
+        if ends or self._is_float:
+            scale, offset = Fraction(str(self._scale or 1)), Fraction(str(self._offset))
+            ends = sorted((Fraction(str(end)) - offset) / scale for end in ends or RANDOM_FLOATS)
+        if self._is_float:
+            largest = LARGEST_FLOATS[self._length]
+            return tuple(float(min(max(end, -largest), largest)) for end in ends)
+        low, high = self._raw_ends
+        if ends:
+            inside = max(low, math.ceil(ends[0])), min(high, math.floor(ends[1]))
+            if inside[0] <= inside[1]:
+                return inside
+        return low, high
+
+    @cached_property
+    def _random_states(self) -> list[int]:
+        """Names from 0 or 1 up are a list of states. Others only mark special values, such as 255
+        for "not available" on a speed."""
+        if len(self._names.keys() & {0, 1, 2}) < 2:
+            return []
+        low, high = self._random_ends
+        return [value for value in self._names if low <= value <= high]
+
+    def can_hold(self, raw: int) -> bool:
+        return 0 <= raw < 1 << self._length
+
+    @property
+    def _raw_ends(self) -> tuple[int, int]:
+        top = 1 << self._length
+        return (-(top >> 1), (top >> 1) - 1) if self._is_signed else (0, top - 1)
+
     def to_raw(self, value: int | float) -> int:
         """The bits of a value from before the factor and the offset."""
         if self._is_float:
@@ -264,13 +379,13 @@ class _LiveSignal:
                 return int.from_bytes(struct.pack(FLOAT_FORMATS[self._length], value))
             except OverflowError:
                 raise ValueError(f"Too large for {self._length} bits.") from None
-        value, top = round(value), 1 << self._length
-        low, high = (-(top >> 1), (top >> 1) - 1) if self._is_signed else (0, top - 1)
+        value = round(value)
+        low, high = self._raw_ends
         if not low <= value <= high:
             ends = sorted((low, high), key=lambda end: end * self._scale)
             shown = " to ".join(self._number(end) for end in ends)
             raise ValueError(f"{self.name} can only hold {shown}{self._unit}.")
-        return value & (top - 1)
+        return value & ((1 << self._length) - 1)
 
     def parse(self, text: str) -> int:
         text = text.strip()
@@ -326,9 +441,7 @@ class _LiveSignal:
     def _widest(self) -> int:
         if self._is_float:
             return MAX_VALUE_WIDTH
-        top = 1 << self._length
-        extremes = (-(top >> 1), (top >> 1) - 1) if self._is_signed else (0, top - 1)
-        texts = [self._number(value) for value in extremes] + list(self._names.values())
+        texts = [self._number(value) for value in self._raw_ends] + list(self._names.values())
         return min(MAX_VALUE_WIDTH, max(map(len, texts)))
 
 

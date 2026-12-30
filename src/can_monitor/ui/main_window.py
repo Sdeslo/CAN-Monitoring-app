@@ -146,7 +146,7 @@ class MainWindow(QMainWindow):
         layout.addLayout(self._build_view_row())
         layout.addWidget(tables, 1)
         self.log_viewer = LogViewer(lambda: self.database_editor.document)
-        self.send_tab = SendTab(lambda: self.database_editor.document)
+        self.send_tab = SendTab(lambda: self.database_editor.document, self._traffic)
         self.send_tab.repeating_changed.connect(self._show_repeating)
         self.device_settings = DeviceSettings()
         self.device_settings.busy_changed.connect(self._update_controls)
@@ -517,7 +517,7 @@ class MainWindow(QMainWindow):
         start_s = time.time()
         for part in (self._ids, self._trace, self._graphs):
             part.start_s = start_s
-        self.send_tab.load_test.is_simulated = port in (SIMULATED, SIMULATED_FULL)
+        self.send_tab.set_simulated(port in (SIMULATED, SIMULATED_FULL))
         self._session = Session(open_bus, self._traffic, settings)
 
     def _refresh(self) -> None:
@@ -675,7 +675,11 @@ class MainWindow(QMainWindow):
             )
             event.ignore()
             return
-        if not self.recorder.confirm_discard() or not self.database_editor.confirm_discard():
+        if not (
+            self.recorder.confirm_discard()
+            and self.database_editor.confirm_discard()
+            and self.send_tab.setup_menu.confirm_discard(is_closing=True)
+        ):
             event.ignore()
             return
         self._autodetect.stop_and_wait()

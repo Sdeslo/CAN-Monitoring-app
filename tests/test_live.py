@@ -141,3 +141,59 @@ def test_a_template_has_the_database_start_values_and_cycle_time():
     assert engine.frame.data == bytes([0, 0, 40, 0, 0, 0, 0, 0])
     fd = next(t for t in decoder.templates() if t.name == "FdBig")
     assert fd.frame.is_fd and fd.frame.length == 64
+
+
+def test_random_frames_keep_to_the_ranges_names_and_multiplexer_values():
+    document = Document.open(SAMPLE)
+    decoder = LiveDecoder(document)
+    database = cantools.database.load_file(SAMPLE)
+    gears, multiplexers, speeds = set(), set(), []
+    for template in decoder.templates():
+        message = database.get_message_by_name(template.name)
+        for _ in range(300):
+            frame = decoder.random_frame(template.frame)
+            assert frame._replace(data=b"") == template.frame._replace(data=b"")
+            values = message.decode(frame.data, decode_choices=False)
+            for signal in message.signals:
+                if signal.name in values and signal.minimum != signal.maximum:
+                    assert signal.minimum <= values[signal.name] <= signal.maximum
+            gears.add(values.get("Gear"))
+            multiplexers.add(values.get("Mux"))
+            speeds.append(values.get("EngineSpeed", 0))
+    assert gears == {None, 0, 1, 2, 3}
+    assert multiplexers == {None, 0, 1}
+    assert max(speeds) > 14000
+
+
+@pytest.mark.parametrize("scale", [-0.5, 0.1, 3])
+def test_random_values_stay_in_odd_ranges(scale):
+    for is_signed, low, high in ((True, -7, 7), (False, 0, 10), (False, 1000, 5000)):
+        signal = Signal(
+            "S",
+            0,
+            6,
+            is_signed=is_signed,
+            conversion=LinearConversion(scale, 0, is_float=False),
+            minimum=low,
+            maximum=high,
+        )
+        document = Document(Database(messages=[Message(1, "M", 1, [signal])]))
+        decoder = LiveDecoder(document)
+        frame = decoder.templates()[0].frame
+        ends = [scale * raw for raw in ((-32, 31) if is_signed else (0, 63))]
+        is_reachable = low <= max(ends) and high >= min(ends)
+        for _ in range(200):
+            value = decoder.physical_value(decoder.random_frame(frame), "S")
+            assert not is_reachable or low - 1e-9 <= value <= high + 1e-9
+
+
+def test_messages_are_listed_by_the_node_that_sends_them():
+    document = Document.open(SAMPLE)
+    document.database.messages[1].senders.clear()
+    nodes = LiveDecoder(document).templates_by_node()
+    assert {name: [t.name for t in templates] for name, templates in nodes.items()} == {
+        "ECU": ["EngineData", "J1939Like", "FdBig"],
+        "Display": [],
+        "Logger": [],
+        "": ["Status"],
+    }

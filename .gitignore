@@ -26,6 +26,8 @@ CLAUDE.md
 *.DAT
 *.trc
 *.log
+# Send setups name messages and signals.
+*.cansetup
 # Copies the database editor makes when saving.
 *.bak
 *.saving
